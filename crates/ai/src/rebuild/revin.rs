@@ -22,6 +22,9 @@ const SWIFT_TOOL: &str = "revin_recover_swift";
 const ANDROID_TOOL: &str = "revin_recover_android";
 const SIMULATOR_TOOL: &str = "revin_run_simulator";
 const API_TOOL: &str = "revin_reverse_api";
+/// How many of the site's code files that weren't loaded RevIn may fetch to read what they can call
+/// (public files from the site's own asset folder; about 0.5 MB each).
+const FETCH_CODE: u32 = 300;
 /// Where RevIn's description of a website's API goes, under [`REVIN_DIR`] (and, for an app, under
 /// [`DYNAMIC_DIR`]).
 pub(super) const API_DIR: &str = "api";
@@ -292,9 +295,10 @@ impl Worker {
         if out.exists() {
             std::fs::remove_dir_all(&out).map_err(|e| ToolError::io(out.display(), e))?;
         }
-        // The site's own code (capture/**/scripts) adds what it can call beyond what it did.
-        let params =
-            json!({"input": capture.display().to_string(), "output": out.display().to_string(), "client": true, "scripts": capture.display().to_string()});
+        // The site's own code (capture/**/scripts) adds what it can call beyond what it did, and
+        // the code it names but loads later (its other pages' operations), within a budget.
+        let params = json!({"input": capture.display().to_string(), "output": out.display().to_string(), "client": true,
+            "scripts": capture.display().to_string(), "fetch_code": FETCH_CODE});
         if let Err(e) = self.call(API_TOOL, params) {
             self.step(ws, Step::Study, Status::Inspecting, &format!("RevIn couldn't read the site's API: {}", e.message))?;
         }
