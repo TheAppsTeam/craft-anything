@@ -89,6 +89,9 @@ pub struct SiteBrowser {
     /// The API requests the last page made while it opened, as redacted HAR entries
     /// ([`web_har`]); web_site_capture writes them to `network.har`.
     pub network: Mutex<Vec<Value>>,
+    /// The JavaScript the last page loaded (address, code): web_site_capture keeps it in `scripts/`
+    /// for reading what the site can call.
+    pub scripts: Mutex<Vec<(String, String)>>,
     /// The site key whose saved sign-in this browser started with; `None`: a fresh private profile.
     pub signed_in: Option<String>,
     /// Revision of the saved profile copied at launch; `None` for a fresh profile.
@@ -193,6 +196,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 url: Mutex::new(String::new()),
                 health: Mutex::new(Value::Null),
                 network: Mutex::new(Vec::new()),
+                scripts: Mutex::new(Vec::new()),
                 signed_in: want.clone(),
                 sign_in_revision: revision,
                 _owner: Mutex::new(b),
@@ -206,12 +210,15 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     let mut client = page_client(&site, &dl)?;
     // Clean room keeps what a visitor sees: the page's requests aren't recorded.
     let record_api = !ctx.session.clean_room();
-    let r = navigate_recording(&mut client, &url, p.width, p.height, p.settle_ms, record_api, &dl)
-        .and_then(|(health, api)| Ok((health, api, page_facts(&mut client, &dl)?)));
+    let r = navigate_full(&mut client, &url, p.width, p.height, p.settle_ms, record_api, &dl)
+        .and_then(|(health, api, scripts)| Ok((health, api, scripts, page_facts(&mut client, &dl)?)));
     cleanup(&mut client, &dl);
-    let (health, api, facts) = r?;
+    let (health, api, scripts, facts) = r?;
     if let Ok(mut n) = site.network.lock() {
         *n = api;
+    }
+    if let Ok(mut s) = site.scripts.lock() {
+        *s = scripts;
     }
     let final_url = facts.get("url").and_then(Value::as_str).unwrap_or(&url).to_string();
     if let Ok(mut u) = site.url.lock() {
@@ -368,6 +375,23 @@ pub(crate) fn navigate_recording(
     record_api: bool,
     dl: &Deadline,
 ) -> Result<(Value, Vec<Value>), ToolError> {
+    navigate_full(client, url, width, height, settle_ms, record_api, dl).map(|(h, api, _)| (h, api))
+}
+
+/// What a page left while it opened: its health, its API requests (redacted HAR entries) and its
+/// scripts (address, code).
+pub(crate) type Loaded = (Value, Vec<Value>, Vec<(String, String)>);
+
+/// [`navigate_recording`], and with `record_api` also the page's scripts (address, code).
+pub(crate) fn navigate_full(
+    client: &mut CdpClient,
+    url: &str,
+    width: u32,
+    height: u32,
+    settle_ms: u64,
+    record_api: bool,
+    dl: &Deadline,
+) -> Result<Loaded, ToolError> {
     client.call("Page.enable", json!({}), None, dl)?;
     // Errors and failed requests are read from the browser's own events; a browser that refuses
     // one of these still loads the page.
@@ -401,10 +425,35 @@ pub(crate) fn navigate_recording(
     client.pump_until(&settle)?;
     keep(client.take_events());
     let api = if record_api { api_entries(client, &seen, dl) } else { Vec::new() };
+    let scripts = if record_api { script_bodies(client, &seen, dl) } else { Vec::new() };
     for domain in ["Network.disable", "Log.disable"] {
         let _ = client.call(domain, json!({}), None, dl);
     }
-    Ok((page_health(&seen), api))
+    Ok((page_health(&seen), api, scripts))
+}
+
+/// The code of the scripts the page loaded, read from the browser while it holds them (bounded by
+/// [`web_har::MAX_SCRIPT_BYTES`] in all).
+fn script_bodies(client: &mut CdpClient, events: &[CdpEvent], dl: &Deadline) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut total = 0usize;
+    for (id, url) in web_har::scripts(events) {
+        if dl.expired() || total >= web_har::MAX_SCRIPT_BYTES {
+            break;
+        }
+        let Ok(r) = client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) else { continue };
+        let Some(body) = r.get("body").and_then(Value::as_str) else { continue };
+        let text = if r.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+            web_common::b64_decode(body).ok().and_then(|b| String::from_utf8(b).ok())
+        } else {
+            Some(body.to_string())
+        };
+        if let Some(t) = text {
+            total += t.len();
+            out.push((url, t));
+        }
+    }
+    out
 }
 
 /// The page's API requests among `events` as redacted HAR entries, their bodies read from the
@@ -1036,6 +1085,19 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         write_new_file(&out, &[NETWORK_HAR.into()], &har).map_err(ToolError::invalid)?;
         files.push(NETWORK_HAR);
     }
+    // The page's own code (what any visitor's browser downloads), for reading what it can call.
+    let scripts = if visitor { Vec::new() } else { site.scripts.lock().map(|s| s.clone()).unwrap_or_default() };
+    if !scripts.is_empty() {
+        let mut index = Vec::new();
+        for (i, (url, code)) in scripts.iter().enumerate() {
+            let name = format!("{:03}.js", i + 1);
+            write_new_file(&out, &[SCRIPTS_DIR.into(), name.clone()], code.as_bytes()).map_err(ToolError::invalid)?;
+            index.push(json!({"file": name, "url": web_har::redact_url(url), "bytes": code.len()}));
+        }
+        let idx = serde_json::to_vec_pretty(&json!({"scripts": index})).map_err(|e| ToolError::internal(e.to_string()))?;
+        write_new_file(&out, &[SCRIPTS_DIR.into(), "scripts.json".into()], &idx).map_err(ToolError::invalid)?;
+        files.push(SCRIPTS_DIR);
+    }
 
     let summary = format!(
         "Captured {shown}: {} screenshot(s), {} outline items, {} headings, {images} images, {} links, {} forms → {}.",
@@ -1059,6 +1121,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             "design": blueprint.get("design"),
             "files": files,
             "api_requests": api.len(),
+            "scripts": scripts.len(),
             "signed_in": signed_in,
             "signed_in_site": site.signed_in,
             "sign_in_page": sign_in_page,
@@ -1084,6 +1147,8 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 
 /// Where web_site_capture writes the page's API requests (redacted HAR), in its folder.
 pub const NETWORK_HAR: &str = "network.har";
+/// Where web_site_capture keeps the page's own JavaScript, in its folder.
+pub const SCRIPTS_DIR: &str = "scripts";
 
 /// Said when a page captured signed out asks for a password.
 const SIGN_IN_HINT: &str =

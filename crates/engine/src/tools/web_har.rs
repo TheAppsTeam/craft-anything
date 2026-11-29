@@ -298,6 +298,24 @@ fn exchanges(events: &[CdpEvent]) -> (Vec<String>, HashMap<String, Exchange>) {
     (order, by_id)
 }
 
+/// Most scripts kept from one page, and their most bytes in all.
+pub const MAX_SCRIPTS: usize = 200;
+pub const MAX_SCRIPT_BYTES: usize = 120 << 20;
+
+/// The page's own JavaScript files (request id, address): their code says what the site can call,
+/// beyond what it did call while captured.
+pub fn scripts(events: &[CdpEvent]) -> Vec<(String, String)> {
+    let (order, by_id) = exchanges(events);
+    order
+        .into_iter()
+        .filter_map(|id| {
+            let x = by_id.get(&id)?;
+            (x.resource == "Script" && x.done && x.url.starts_with("http")).then(|| (id.clone(), x.url.clone()))
+        })
+        .take(MAX_SCRIPTS)
+        .collect()
+}
+
 /// Request ids of the API responses whose bodies are worth reading (finished, at most [`MAX_BODIES`]),
 /// and those whose request body the browser didn't include in its event.
 pub fn wanted(events: &[CdpEvent]) -> (Vec<String>, Vec<String>) {
@@ -521,6 +539,31 @@ mod tests {
         ]);
         let calls: Vec<String> = api_calls(&har).into_iter().collect();
         assert_eq!(calls, vec!["GET /graphql#Me", "POST /graphql#ListIssues", "POST /graphql#Me", "POST /graphql#Save"]);
+    }
+
+    #[test]
+    fn the_pages_scripts_are_found() {
+        let events = vec![
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Script", "request": {"url": "https://cdn.x.io/app.js", "method": "GET", "headers": {}}}),
+            ),
+            ev(
+                "Network.responseReceived",
+                json!({"requestId": "1", "type": "Script", "response": {"status": 200, "mimeType": "text/javascript", "headers": {}}}),
+            ),
+            ev("Network.loadingFinished", json!({"requestId": "1"})),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "2", "type": "Script", "request": {"url": "https://cdn.x.io/late.js", "method": "GET", "headers": {}}}),
+            ),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "3", "type": "Image", "request": {"url": "https://cdn.x.io/a.png", "method": "GET", "headers": {}}}),
+            ),
+            ev("Network.loadingFinished", json!({"requestId": "3"})),
+        ];
+        assert_eq!(scripts(&events), vec![("1".to_string(), "https://cdn.x.io/app.js".to_string())]);
     }
 
     #[test]

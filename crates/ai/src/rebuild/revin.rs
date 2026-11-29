@@ -266,7 +266,9 @@ pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
         "While its pages opened, the site talked to its own API: {own} endpoint(s), {} with a response schema{}. \
 capture/{REVIN_DIR}/{API_DIR}/ describes it (API.md to read, openapi.json and API_REPORT.json for the paths, parameters and JSON shapes; \
 structure only, no values{}). Build the same calls with the same shapes; where the build can't reach that service, \
-serve the same shapes from a local stand-in rather than inventing others.",
+serve the same shapes from a local stand-in rather than inventing others. Its from_code part lists what the site's own code \
+can call beyond that (GraphQL operations and API addresses found in its JavaScript, not observed): use it to name and \
+shape the actions the pages didn't show, never as proof that a call happened.",
         s["with_response_schema"].as_u64().unwrap_or(0),
         if auth.is_empty() { String::new() } else { format!(", auth: {auth}") },
         if dir.join("api_client.py").exists() { "; api_client.py is a client of exactly those calls" } else { "" }
@@ -290,7 +292,10 @@ impl Worker {
         if out.exists() {
             std::fs::remove_dir_all(&out).map_err(|e| ToolError::io(out.display(), e))?;
         }
-        if let Err(e) = self.call(API_TOOL, json!({"input": capture.display().to_string(), "output": out.display().to_string(), "client": true})) {
+        // The site's own code (capture/**/scripts) adds what it can call beyond what it did.
+        let params =
+            json!({"input": capture.display().to_string(), "output": out.display().to_string(), "client": true, "scripts": capture.display().to_string()});
+        if let Err(e) = self.call(API_TOOL, params) {
             self.step(ws, Step::Study, Status::Inspecting, &format!("RevIn couldn't read the site's API: {}", e.message))?;
         }
         Ok(())
