@@ -77,8 +77,15 @@ pub fn redact_url(url: &str) -> String {
     };
     match query.filter(|q| !q.is_empty()) {
         Some(q) => {
-            let names: Vec<String> =
-                q.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();
+            // a GraphQL GET keeps its operation's name (it names the app's code, not the person)
+            let names: Vec<String> = q
+                .split('&')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    let (k, v) = p.split_once('=').unwrap_or((p, ""));
+                    if k == "operationName" && IDENT.as_ref().is_some_and(|r| r.is_match(v)) { format!("{k}={v}") } else { format!("{k}=%3Credacted%3E") }
+                })
+                .collect();
             format!("{base}?{}", names.join("&"))
         }
         None => base,
@@ -110,13 +117,57 @@ pub fn redact_headers(headers: &Value) -> Vec<Value> {
     out
 }
 
-/// A body's redacted text: the skeleton of JSON, form field names, nothing for anything else.
+static GQL_OP: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\s*(query|mutation|subscription)\b\s*([A-Za-z_][A-Za-z0-9_]*)?").ok());
+static IDENT: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,99}$").ok());
+
+/// A GraphQL operation's name (from `operationName`, or the query's own `query Name`), which
+/// names the app's code, not the person: kept so operations sent to one address stay apart.
+fn graphql_skeleton(original: &Value, skel: &mut Value) {
+    let (Some(o), Some(s)) = (original.as_object(), skel.as_object_mut()) else { return };
+    let Some(q) = o.get("query").and_then(Value::as_str).or(o.get("operationName").and_then(Value::as_str).map(|_| "")) else { return };
+    let parsed = GQL_OP.as_ref().and_then(|r| r.captures(q));
+    let kind = parsed.as_ref().and_then(|c| c.get(1)).map_or("query", |m| m.as_str());
+    let name = o
+        .get("operationName")
+        .and_then(Value::as_str)
+        .filter(|n| IDENT.as_ref().is_some_and(|r| r.is_match(n)))
+        .or_else(|| parsed.as_ref().and_then(|c| c.get(2)).map(|m| m.as_str()));
+    if let Some(n) = name {
+        s.insert("operationName".into(), json!(n));
+    }
+    if o.contains_key("query") {
+        s.insert("query".into(), json!(name.map_or_else(|| kind.to_string(), |n| format!("{kind} {n}"))));
+    }
+}
+
+/// The skeleton of a JSON body, GraphQL operation names kept (one operation, or a batch).
+fn body_skeleton(v: &Value) -> Value {
+    let mut skel = skeleton(v);
+    match (v, &mut skel) {
+        (Value::Array(items), Value::Array(out)) if items.iter().any(|i| i.get("query").is_some() || i.get("operationName").is_some()) => {
+            *out = items
+                .iter()
+                .take(50)
+                .map(|i| {
+                    let mut s = skeleton(i);
+                    graphql_skeleton(i, &mut s);
+                    s
+                })
+                .collect();
+        }
+        _ => graphql_skeleton(v, &mut skel),
+    }
+    skel
+}
+
+/// A body's redacted text: the skeleton of JSON (GraphQL operation names kept), form field
+/// names, nothing for anything else.
 pub fn redact_body(text: &str, mime: &str) -> Option<String> {
     let t = text.trim();
     if (mime.contains("json") || t.starts_with('{') || t.starts_with('['))
         && let Ok(v) = serde_json::from_str::<Value>(t)
     {
-        return serde_json::to_string(&skeleton(&v)).ok();
+        return serde_json::to_string(&body_skeleton(&v)).ok();
     }
     if mime.contains("x-www-form-urlencoded") {
         let names: Vec<String> =
@@ -351,10 +402,29 @@ pub fn api_calls(har: &Value) -> std::collections::BTreeSet<String> {
             if THIRD_PARTY.as_ref().is_some_and(|r| r.is_match(host)) {
                 return None;
             }
-            let path = path.split(['?', '#']).next().unwrap_or_default();
-            Some(format!("{} /{}", method.to_ascii_uppercase(), template_path(path)))
+            let clean = path.split(['?', '#']).next().unwrap_or_default();
+            let call = format!("{} /{}", method.to_ascii_uppercase(), template_path(clean));
+            Some(graphql_operations(e, path).into_iter().map(|op| format!("{call}#{op}")).collect::<Vec<_>>()).filter(|v| !v.is_empty()).or(Some(vec![call]))
         })
+        .flatten()
         .collect()
+}
+
+/// The GraphQL operation names of one entry (its redacted body or `operationName` in its address).
+fn graphql_operations(entry: &Value, path: &str) -> Vec<String> {
+    let name = |v: &Value| v.get("operationName").and_then(Value::as_str).filter(|n| !n.starts_with('<')).map(String::from);
+    let body = entry.pointer("/request/postData/text").and_then(Value::as_str).and_then(|t| serde_json::from_str::<Value>(t).ok());
+    let mut ops: Vec<String> = match &body {
+        Some(Value::Array(items)) => items.iter().filter_map(name).collect(),
+        Some(v) => name(v).into_iter().collect(),
+        None => Vec::new(),
+    };
+    if ops.is_empty()
+        && let Some((_, q)) = path.split_once('?')
+    {
+        ops.extend(q.split('&').filter_map(|p| p.strip_prefix("operationName=")).filter(|v| !v.starts_with('%')).map(String::from));
+    }
+    ops
 }
 
 /// A HAR 1.2 document of `entries`.
@@ -381,6 +451,34 @@ mod tests {
         let calls: Vec<String> = api_calls(&har).into_iter().collect();
         assert_eq!(calls, vec!["GET /v1/items/{id}".to_string(), "POST /v1/orders/{id}/pay".to_string()]);
         assert_eq!(template_path("users/me/settings"), "users/me/settings");
+    }
+
+    #[test]
+    fn graphql_operations_keep_their_names_and_nothing_else() {
+        let one = redact_body(
+            r#"{"operationName":"ListIssues","query":"query ListIssues($k: String) { issues(key: $k) { id summary } }","variables":{"k":"SECRET-1"}}"#,
+            "application/json",
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(v, json!({"operationName": "ListIssues", "query": "query ListIssues", "variables": {"k": "<string>"}}));
+        let batch = redact_body(r#"[{"query":"mutation Save { save(x: \"SECRET\") }"},{"operationName":"Me","query":"{ me { email } }"}]"#, "application/json")
+            .unwrap();
+        assert!(!batch.contains("SECRET") && !batch.contains("email"), "{batch}");
+        let b: Value = serde_json::from_str(&batch).unwrap();
+        assert_eq!(b[0]["query"], "mutation Save");
+        assert_eq!(b[1]["operationName"], "Me");
+        assert_eq!(
+            redact_url("https://x.io/graphql?operationName=Me&variables=%7B%22id%22%3A1%7D"),
+            "https://x.io/graphql?operationName=Me&variables=%3Credacted%3E"
+        );
+        let har = document(vec![
+            json!({"request": {"method": "POST", "url": "https://x.io/graphql", "postData": {"text": one}}}),
+            json!({"request": {"method": "POST", "url": "https://x.io/graphql", "postData": {"text": batch}}}),
+            json!({"request": {"method": "GET", "url": "https://x.io/graphql?operationName=Me&variables=%3Credacted%3E"}}),
+        ]);
+        let calls: Vec<String> = api_calls(&har).into_iter().collect();
+        assert_eq!(calls, vec!["GET /graphql#Me", "POST /graphql#ListIssues", "POST /graphql#Me", "POST /graphql#Save"]);
     }
 
     #[test]

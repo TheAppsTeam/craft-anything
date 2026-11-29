@@ -221,7 +221,11 @@ pub fn api_calls(dir: &Path) -> BTreeSet<String> {
         .into_iter()
         .flatten()
         .filter(|e| e["third_party"] != true)
-        .filter_map(|e| Some(format!("{} {}", e["method"].as_str()?, e["path"].as_str()?)))
+        .filter_map(|e| {
+            let call = format!("{} {}", e["method"].as_str()?, e["path"].as_str()?);
+            // GraphQL operations share one address: each is its own call
+            Some(e.pointer("/graphql/operation").and_then(Value::as_str).map_or(call.clone(), |op| format!("{call}#{op}")))
+        })
         .collect()
 }
 
@@ -323,13 +327,15 @@ mod api_tests {
             o.path().join("api/API_REPORT.json"),
             report(json!([{"method": "GET", "path": "/api/tags", "third_party": false},
                           {"method": "POST", "path": "/api/chat", "third_party": false},
+                          {"method": "POST", "path": "/graphql", "graphql": {"operation": "Me", "type": "query"}},
                           {"method": "POST", "path": "/g/collect", "third_party": true}])),
         )
         .unwrap();
         let c = compare_api(&api_calls(o.path()), &api_calls(b.path())).unwrap();
-        assert!(!c.passed && c.detail.starts_with("2 of 2 not made"), "{}", c.detail);
+        assert!(!c.passed && c.detail.starts_with("3 of 3 not made"), "{}", c.detail);
+        assert!(c.detail.contains("POST /graphql#Me"), "{}", c.detail);
         std::fs::create_dir_all(b.path().join("api")).unwrap();
-        std::fs::write(b.path().join("api/API_REPORT.json"), report(json!([{"method": "GET", "path": "/api/tags"}, {"method": "POST", "path": "/api/chat"}])))
+        std::fs::write(b.path().join("api/API_REPORT.json"), report(json!([{"method": "GET", "path": "/api/tags"}, {"method": "POST", "path": "/api/chat"}, {"method": "POST", "path": "/graphql", "graphql": {"operation": "Me"}}])))
             .unwrap();
         assert!(compare_api(&api_calls(o.path()), &api_calls(b.path())).unwrap().passed);
     }
