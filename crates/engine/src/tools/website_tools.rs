@@ -822,6 +822,11 @@ pub struct CaptureParams {
     /// so comparisons can leave them out (default false).
     #[serde(default)]
     pub noise_pass: bool,
+    /// Ask each GraphQL endpoint the page itself called for its schema (a standard read-only
+    /// introspection query) and keep a compact copy in graphql-schema/, so its operations' fields
+    /// get their types (default true; never in clean room).
+    #[serde(default = "yes")]
+    pub graphql_schema: bool,
     #[serde(default = "d_timeout")]
     pub timeout_secs: u64,
 }
@@ -1090,6 +1095,17 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         write_new_file(&out, &[NETWORK_HAR.into()], &har).map_err(ToolError::invalid)?;
         files.push(NETWORK_HAR);
     }
+    // The schema of the GraphQL endpoints the page called (read-only introspection), for the types
+    // of the fields its operations ask for.
+    if p.graphql_schema && !visitor && !api.is_empty() {
+        for (path, schema) in graphql_schemas(&site, &api, &dl) {
+            let name = format!("{}.json", path.trim_matches('/').replace('/', "_"));
+            write_new_file(&out, &[GRAPHQL_SCHEMA_DIR.into(), name], schema.as_bytes()).map_err(ToolError::invalid)?;
+            if !files.contains(&GRAPHQL_SCHEMA_DIR) {
+                files.push(GRAPHQL_SCHEMA_DIR);
+            }
+        }
+    }
     // The page's own code (what any visitor's browser downloads), for reading what it can call.
     let scripts = if visitor { Vec::new() } else { site.scripts.lock().map(|s| s.clone()).unwrap_or_default() };
     if write_scripts(&out, &scripts)? {
@@ -1144,6 +1160,87 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 
 /// Where web_site_capture writes the page's API requests (redacted HAR), in its folder.
 pub const NETWORK_HAR: &str = "network.har";
+/// Where web_site_capture keeps the GraphQL schemas it read (one compact file per endpoint).
+pub const GRAPHQL_SCHEMA_DIR: &str = "graphql-schema";
+
+/// The read-only introspection the page runs against one of its own GraphQL endpoints (same origin,
+/// its own sign-in), turned into a compact schema: each type's kind, fields with their type and
+/// arguments, input fields and enum values, as type references such as `[JiraIssue!]!`. Kept in the
+/// page as `window.__craftSchema`; returns the status and its length.
+const INTROSPECT_JS: &str = r#"(async () => {
+  const Q = "query CraftIntrospection { __schema { queryType { name } mutationType { name } subscriptionType { name } types { kind name fields(includeDeprecated: true) { name args { name type { ...R } } type { ...R } } inputFields { name type { ...R } } enumValues(includeDeprecated: true) { name } } } } fragment R on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } }";
+  const r = await fetch(__PATH__, {method: "POST", credentials: "include", headers: {"Content-Type": "application/json"}, body: JSON.stringify({operationName: "CraftIntrospection", query: Q})});
+  if (!r.ok) return {status: r.status};
+  const j = await r.json().catch(() => null);
+  const s = j && j.data && j.data.__schema;
+  if (!s) return {status: r.status};
+  const ref = t => !t ? "" : t.kind === "NON_NULL" ? ref(t.ofType) + "!" : t.kind === "LIST" ? "[" + ref(t.ofType) + "]" : t.name;
+  const types = {};
+  for (const t of s.types) {
+    if (t.name.startsWith("__")) continue;
+    const o = {kind: t.kind};
+    if (t.fields) { o.fields = {}; for (const f of t.fields) o.fields[f.name] = f.args && f.args.length ? [ref(f.type), Object.fromEntries(f.args.map(a => [a.name, ref(a.type)]))] : ref(f.type); }
+    if (t.inputFields) o.inputs = Object.fromEntries(t.inputFields.map(a => [a.name, ref(a.type)]));
+    if (t.enumValues) o.values = t.enumValues.map(v => v.name);
+    types[t.name] = o;
+  }
+  window.__craftSchema = JSON.stringify({query: s.queryType && s.queryType.name, mutation: s.mutationType && s.mutationType.name, subscription: s.subscriptionType && s.subscriptionType.name, types});
+  return {status: r.status, length: window.__craftSchema.length};
+})()"#;
+
+/// Largest schema kept, and the piece read from the page at a time.
+const MAX_SCHEMA_BYTES: usize = 200 << 20;
+const SCHEMA_PIECE: usize = 8 << 20;
+
+/// The GraphQL endpoints on the page's own origin that its requests used (persisted-query paths
+/// such as `/graphql/pq/{id}` count as their endpoint), at most three.
+pub fn graphql_endpoints(api: &[Value]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for e in api {
+        let url = e.pointer("/request/url").and_then(Value::as_str).unwrap_or_default();
+        let path = url
+            .split_once("://")
+            .and_then(|(_, r)| r.split_once('/'))
+            .map(|(_, p)| format!("/{}", p.split(['?', '#']).next().unwrap_or("")))
+            .unwrap_or_default();
+        let Some(at) = path.find("graphql") else { continue };
+        let endpoint = path[..at + "graphql".len()].to_string();
+        if !endpoint.ends_with("/subscriptions") && !out.contains(&endpoint) && out.len() < 3 {
+            out.push(endpoint);
+        }
+    }
+    out
+}
+
+/// Each GraphQL endpoint's compact schema (endpoint path, JSON), read through the page; an endpoint
+/// that doesn't answer introspection is left out.
+fn graphql_schemas(site: &SiteBrowser, api: &[Value], dl: &Deadline) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(mut client) = page_client(site, dl) else { return out };
+    for path in graphql_endpoints(api) {
+        let script = INTROSPECT_JS.replace("__PATH__", &serde_json::to_string(&path).unwrap_or_default());
+        let Ok(got) = eval(&mut client, &script, dl) else { continue };
+        let Some(len) = got.get("length").and_then(Value::as_u64).map(|n| n as usize).filter(|n| *n > 0 && *n <= MAX_SCHEMA_BYTES) else { continue };
+        let mut text = String::with_capacity(len);
+        let mut ok = true;
+        for start in (0..len).step_by(SCHEMA_PIECE) {
+            match eval(&mut client, &format!("window.__craftSchema.slice({start}, {})", start + SCHEMA_PIECE), dl) {
+                Ok(Value::String(piece)) => text.push_str(&piece),
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        let _ = eval(&mut client, "delete window.__craftSchema", dl);
+        if ok {
+            out.push((path, text));
+        }
+    }
+    cleanup(&mut client, dl);
+    out
+}
+
 /// Where web_site_capture keeps the page's own JavaScript, in its folder.
 pub const SCRIPTS_DIR: &str = "scripts";
 
@@ -1521,6 +1618,18 @@ fn web_site_close(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
 #[cfg(test)]
 mod request_path_tests {
     use super::*;
+
+    #[test]
+    fn graphql_endpoints_come_from_the_pages_own_calls() {
+        let api = vec![
+            json!({"request": {"url": "https://x.io/gateway/api/graphql/pq/{id}?operation=A"}}),
+            json!({"request": {"url": "https://x.io/gateway/api/graphql"}}),
+            json!({"request": {"url": "wss://x.io/gateway/api/graphql/subscriptions"}}),
+            json!({"request": {"url": "https://x.io/jsw2/graphql?operation=B"}}),
+            json!({"request": {"url": "https://x.io/rest/api/3/myself"}}),
+        ];
+        assert_eq!(graphql_endpoints(&api), vec!["/gateway/api/graphql".to_string(), "/jsw2/graphql".to_string()]);
+    }
 
     #[test]
     fn a_requests_path_loses_its_ids() {
