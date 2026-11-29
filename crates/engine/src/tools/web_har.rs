@@ -36,6 +36,20 @@ static FORMATS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
     .collect()
 });
 
+/// An object key that holds a value (an address with ids in it, an id, an email) keeps only its
+/// shape: keys of maps keyed by records or addresses are data too.
+fn redact_key(k: &str) -> String {
+    if k.contains('/') {
+        let (path, _) = k.split_once('?').unwrap_or((k, ""));
+        let path = path.split_once("://").map_or(path.to_string(), |(scheme, rest)| {
+            let (host, p) = rest.split_once('/').unwrap_or((rest, ""));
+            format!("{scheme}://{host}/{p}")
+        });
+        return template_path(&path);
+    }
+    if is_value_segment(k, "") { "{id}".into() } else { k.to_string() }
+}
+
 /// The same JSON with every value replaced by a placeholder of its kind.
 pub fn skeleton(v: &Value) -> Value {
     fn go(v: &Value, depth: u32) -> Value {
@@ -56,7 +70,7 @@ pub fn skeleton(v: &Value) -> Value {
                 json!(format!("<{}>", kind.unwrap_or("string")))
             }
             Value::Array(a) => Value::Array(a.first().map(|x| go(x, depth + 1)).into_iter().collect()),
-            Value::Object(o) => Value::Object(o.iter().take(200).map(|(k, x)| (k.clone(), go(x, depth + 1))).collect::<Map<_, _>>()),
+            Value::Object(o) => Value::Object(o.iter().take(200).map(|(k, x)| (redact_key(k), go(x, depth + 1))).collect::<Map<_, _>>()),
             Value::Null => Value::Null,
         }
     }
@@ -71,6 +85,8 @@ pub fn redact_url(url: &str) -> String {
         Some((scheme, rest)) => {
             let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
             let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            // ids, account ids, tokens and emails in the path are values too
+            let path = template_path(path);
             if rest.contains('/') { format!("{scheme}://{host}/{path}") } else { format!("{scheme}://{host}") }
         }
         None => base.to_string(),
@@ -83,7 +99,7 @@ pub fn redact_url(url: &str) -> String {
                 .filter(|p| !p.is_empty())
                 .map(|p| {
                     let (k, v) = p.split_once('=').unwrap_or((p, ""));
-                    if k == "operationName" && IDENT.as_ref().is_some_and(|r| r.is_match(v)) { format!("{k}={v}") } else { format!("{k}=%3Credacted%3E") }
+                    if GQL_KEYS.contains(&k) && IDENT.as_ref().is_some_and(|r| r.is_match(v)) { format!("{k}={v}") } else { format!("{k}=%3Credacted%3E") }
                 })
                 .collect();
             format!("{base}?{}", names.join("&"))
@@ -118,6 +134,8 @@ pub fn redact_headers(headers: &Value) -> Vec<Value> {
 }
 
 static GQL_OP: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^\s*(query|mutation|subscription)\b\s*([A-Za-z_][A-Za-z0-9_]*)?").ok());
+/// Query keys that carry a GraphQL operation's name (`operationName`; Atlassian and others use `operation`).
+const GQL_KEYS: [&str; 3] = ["operationName", "operation", "opName"];
 static IDENT: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z0-9_.:-]{0,99}$").ok());
 
 /// A GraphQL operation's name (from `operationName`, or the query's own `query Name`), which
@@ -367,23 +385,34 @@ static THIRD_PARTY: LazyLock<Option<Regex>> = LazyLock::new(|| {
     .ok()
 });
 
+static HAS_UUID: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}").ok());
+
+/// A path segment that holds a value (a record or account id, a hash, a token, an email, a date)
+/// rather than naming a resource. `prev` is the segment before it: a short number after a word
+/// that isn't a collection (`/rest/api/3/`, `/v2/`) is a version, not an id.
+pub fn is_value_segment(seg: &str, prev: &str) -> bool {
+    if seg.is_empty() || seg.starts_with('{') {
+        return false;
+    }
+    let digits = seg.chars().all(|c| c.is_ascii_digit());
+    if digits {
+        return seg.len() > 2 || prev.ends_with('s') || prev.starts_with('{');
+    }
+    HAS_UUID.as_ref().is_some_and(|r| r.is_match(seg))
+        || FORMATS.iter().any(|(k, r)| matches!(*k, "date" | "email") && r.is_match(seg))
+        || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit()) && seg.chars().any(|c| c.is_ascii_digit()))
+        || (seg.len() >= 20
+            && seg.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+            && seg.chars().any(|c| c.is_ascii_digit())
+            && seg.chars().any(|c| c.is_ascii_alphabetic()))
+        || (seg.contains(':') && seg.chars().filter(char::is_ascii_digit).count() >= 6)
+}
+
 /// A path with the segments that hold values (numbers, uuids, hashes, long tokens, dates) as
 /// `{id}`, so two calls for different records are the same call.
 pub fn template_path(path: &str) -> String {
-    path.split('/')
-        .map(|seg| {
-            let value = !seg.is_empty()
-                && (seg.chars().all(|c| c.is_ascii_digit())
-                    || FORMATS.iter().any(|(k, r)| matches!(*k, "uuid" | "date") && r.is_match(seg))
-                    || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit()) && seg.chars().any(|c| c.is_ascii_digit()))
-                    || (seg.len() >= 20
-                        && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                        && seg.chars().any(|c| c.is_ascii_digit())
-                        && seg.chars().any(|c| c.is_ascii_alphabetic())));
-            if value { "{id}" } else { seg }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+    let segs: Vec<&str> = path.split('/').collect();
+    segs.iter().enumerate().map(|(i, seg)| if is_value_segment(seg, if i > 0 { segs[i - 1] } else { "" }) { "{id}" } else { seg }).collect::<Vec<_>>().join("/")
 }
 
 /// The API calls in a HAR as `METHOD /path/{id}`: the host left out (a build is served elsewhere)
@@ -422,7 +451,9 @@ fn graphql_operations(entry: &Value, path: &str) -> Vec<String> {
     if ops.is_empty()
         && let Some((_, q)) = path.split_once('?')
     {
-        ops.extend(q.split('&').filter_map(|p| p.strip_prefix("operationName=")).filter(|v| !v.starts_with('%')).map(String::from));
+        ops.extend(
+            q.split('&').filter_map(|p| p.split_once('=')).filter(|(k, v)| GQL_KEYS.contains(k) && !v.starts_with('%')).map(|(_, v)| v.to_string()).take(1),
+        );
     }
     ops
 }
@@ -451,6 +482,17 @@ mod tests {
         let calls: Vec<String> = api_calls(&har).into_iter().collect();
         assert_eq!(calls, vec!["GET /v1/items/{id}".to_string(), "POST /v1/orders/{id}/pay".to_string()]);
         assert_eq!(template_path("users/me/settings"), "users/me/settings");
+        assert_eq!(template_path("rest/api/3/myself"), "rest/api/3/myself");
+        assert_eq!(template_path("orders/42"), "orders/{id}");
+        assert_eq!(template_path("rest/api/3/issue/10001"), "rest/api/3/issue/{id}");
+        assert_eq!(
+            template_path("tap-delivery/api/v3/personalization/user/557058:56e1547b-7d7f-463d-8d0d-4bc750887929"),
+            "tap-delivery/api/v3/personalization/user/{id}"
+        );
+        assert_eq!(
+            redact_url("https://x.atlassian.net/user/557058:56e1547b-7d7f-463d-8d0d-4bc750887929?operation=GetUser&id=7"),
+            "https://x.atlassian.net/user/{id}?operation=GetUser&id=%3Credacted%3E"
+        );
     }
 
     #[test]
@@ -479,6 +521,14 @@ mod tests {
         ]);
         let calls: Vec<String> = api_calls(&har).into_iter().collect();
         assert_eq!(calls, vec!["GET /graphql#Me", "POST /graphql#ListIssues", "POST /graphql#Me", "POST /graphql#Save"]);
+    }
+
+    #[test]
+    fn keys_that_hold_values_lose_them() {
+        let v = json!({"/api/user/557058:56e1547b-7d7f-463d-8d0d-4bc750887929/prefs?x=1": {"ms": 3}, "alice@x.io": true, "12345": 1, "name": "a"});
+        let s = skeleton(&v);
+        let keys: Vec<&String> = s.as_object().unwrap().keys().collect();
+        assert_eq!(keys, vec!["/api/user/{id}/prefs", "name", "{id}"]);
     }
 
     #[test]
