@@ -700,7 +700,7 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     // The API calls the controls make (a SaaS loads most of its data this way); not in clean room.
     let record_api = !ctx.session.clean_room();
     let mut net: Vec<CdpEvent> = Vec::new();
-    let r = (|| -> Result<(String, Vec<Value>, usize, Vec<Value>), ToolError> {
+    let r = (|| -> Result<StatesRun, ToolError> {
         client.call("Page.enable", json!({}), None, &dl)?;
         if record_api {
             let _ = client.call("Network.enable", json!({}), None, &dl);
@@ -753,24 +753,28 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             settle_net(&mut client, 300, &mut net)?;
             states.push(row);
         }
-        let api = if record_api {
+        // The API the controls called, and the code they loaded on demand (lazy chunks: often the
+        // full description of operations the first page only names).
+        let (api, scripts) = if record_api {
             settle_net(&mut client, 300, &mut net)?;
             let api = api_entries(&mut client, &net, &dl);
+            let scripts = script_bodies(&mut client, &net, &dl);
             let _ = client.call("Network.disable", json!({}), None, &dl);
-            api
+            (api, scripts)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        Ok((start, states, found.len(), api))
+        Ok((start, states, found.len(), api, scripts))
     })();
     cleanup(&mut client, &dl);
-    let (start, states, found, api) = r?;
+    let (start, states, found, api, scripts) = r?;
     let json_bytes = serde_json::to_vec_pretty(&json!({"url": start, "width": p.width, "states": states})).map_err(|e| ToolError::internal(e.to_string()))?;
     write_new_file(&out, &["states.json".into()], &json_bytes).map_err(ToolError::invalid)?;
     if !api.is_empty() {
         let har = serde_json::to_vec_pretty(&web_har::document(api.clone())).map_err(|e| ToolError::internal(e.to_string()))?;
         write_new_file(&out, &[NETWORK_HAR.into()], &har).map_err(ToolError::invalid)?;
     }
+    write_scripts(&out, &scripts)?;
     let shown = shown_url(&start);
     let pictured = states.iter().filter(|s| s.get("file").is_some()).count();
     let summary = if found == 0 {
@@ -785,7 +789,7 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         browser_env(ctx.session.clean_room(), &browser),
     )
     .params(json!({"max_states": p.max_states, "width": p.width}))
-    .result(json!({"url": start, "found": found, "states": states, "folder": out.display().to_string(), "api_requests": api.len()}))
+    .result(json!({"url": start, "found": found, "states": states, "folder": out.display().to_string(), "api_requests": api.len(), "scripts": scripts.len()}))
     .summary(summary)
     .confidence(Confidence::Observed)
     .authority(Authority::OurRun)
@@ -1053,6 +1057,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     cleanup(&mut client, &dl);
     let (mut blueprint, shots, html) = r?;
     let html_bytes = html.0;
+    redact_request_paths(&mut blueprint);
     if visitor {
         visitor_view(&mut blueprint);
     } else if let (Value::Object(b), Ok(h)) = (&mut blueprint, site.health.lock()) {
@@ -1087,15 +1092,7 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     }
     // The page's own code (what any visitor's browser downloads), for reading what it can call.
     let scripts = if visitor { Vec::new() } else { site.scripts.lock().map(|s| s.clone()).unwrap_or_default() };
-    if !scripts.is_empty() {
-        let mut index = Vec::new();
-        for (i, (url, code)) in scripts.iter().enumerate() {
-            let name = format!("{:03}.js", i + 1);
-            write_new_file(&out, &[SCRIPTS_DIR.into(), name.clone()], code.as_bytes()).map_err(ToolError::invalid)?;
-            index.push(json!({"file": name, "url": web_har::redact_url(url), "bytes": code.len()}));
-        }
-        let idx = serde_json::to_vec_pretty(&json!({"scripts": index})).map_err(|e| ToolError::internal(e.to_string()))?;
-        write_new_file(&out, &[SCRIPTS_DIR.into(), "scripts.json".into()], &idx).map_err(ToolError::invalid)?;
+    if write_scripts(&out, &scripts)? {
         files.push(SCRIPTS_DIR);
     }
 
@@ -1149,6 +1146,27 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
 pub const NETWORK_HAR: &str = "network.har";
 /// Where web_site_capture keeps the page's own JavaScript, in its folder.
 pub const SCRIPTS_DIR: &str = "scripts";
+
+/// What web_page_states_capture saw: the start address, the states, how many controls were found,
+/// the API requests the controls made and the scripts they loaded.
+type StatesRun = (String, Vec<Value>, usize, Vec<Value>, Vec<(String, String)>);
+
+/// Write a page's scripts to `out/scripts/` (NNN.js and scripts.json with each one's redacted
+/// address); false when there were none.
+fn write_scripts(out: &Path, scripts: &[(String, String)]) -> Result<bool, ToolError> {
+    if scripts.is_empty() {
+        return Ok(false);
+    }
+    let mut index = Vec::new();
+    for (i, (url, code)) in scripts.iter().enumerate() {
+        let name = format!("{:03}.js", i + 1);
+        write_new_file(out, &[SCRIPTS_DIR.into(), name.clone()], code.as_bytes()).map_err(ToolError::invalid)?;
+        index.push(json!({"file": name, "url": web_har::redact_url(url), "bytes": code.len()}));
+    }
+    let idx = serde_json::to_vec_pretty(&json!({"scripts": index})).map_err(|e| ToolError::internal(e.to_string()))?;
+    write_new_file(out, &[SCRIPTS_DIR.into(), "scripts.json".into()], &idx).map_err(ToolError::invalid)?;
+    Ok(true)
+}
 
 /// Said when a page captured signed out asks for a password.
 const SIGN_IN_HINT: &str =
@@ -1263,6 +1281,16 @@ fn truncate_utf8(s: &str, max: usize) -> &str {
 /// stylesheets, scripts, fonts and requests it loaded, where its pictures come from (their sizes
 /// stay), its class names, and the query strings (deployment ids, tokens) on the addresses it
 /// shows (#156). Screenshots, visible text, the measured layout and styles, links and forms are kept.
+/// The page's requests (`assets.requests`) keep their address's shape only: ids, account ids and
+/// tokens in a path are a person's data, like the query strings the capture never keeps.
+fn redact_request_paths(blueprint: &mut Value) {
+    for r in blueprint.pointer_mut("/assets/requests").and_then(Value::as_array_mut).into_iter().flatten() {
+        if let Some(u) = r.get("url").and_then(Value::as_str).map(|u| web_har::redact_url(u.split(['?', '#']).next().unwrap_or(u))) {
+            r["url"] = json!(u);
+        }
+    }
+}
+
 fn visitor_view(blueprint: &mut Value) {
     let Value::Object(b) = blueprint else { return };
     for k in ["meta", "breakpoints", "unreadable_stylesheets", "health"] {
@@ -1488,6 +1516,22 @@ fn web_site_close(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
     let _: CloseParams = parse_params(params)?;
     let closed = ctx.session.ext.remove::<SiteBrowser>().is_some();
     Ok(ToolOutput::Value(json!({"closed": closed})))
+}
+
+#[cfg(test)]
+mod request_path_tests {
+    use super::*;
+
+    #[test]
+    fn a_requests_path_loses_its_ids() {
+        let mut b = json!({"assets": {"requests": [
+            {"url": "https://x.atlassian.net/gateway/api/user/557058:56e1547b-7d7f-463d-8d0d-4bc750887929/prefs?k=v"},
+            {"url": "https://x.io/rest/api/3/myself"}
+        ]}});
+        redact_request_paths(&mut b);
+        assert_eq!(b["assets"]["requests"][0]["url"], "https://x.atlassian.net/gateway/api/user/{id}/prefs");
+        assert_eq!(b["assets"]["requests"][1]["url"], "https://x.io/rest/api/3/myself");
+    }
 }
 
 #[cfg(test)]
