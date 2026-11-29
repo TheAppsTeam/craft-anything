@@ -1,0 +1,383 @@
+//! The requests a website or SaaS makes while it loads, as a standard HAR 1.2 that keeps the API's
+//! structure and none of its values: what RevIn's `reverse-api` (or any HAR tool) turns into
+//! endpoints, schemas and an OpenAPI description.
+//!
+//! Data minimisation: header values (all but the format ones) become `<redacted>`, cookies are
+//! never kept, query values become `<redacted>`, and JSON bodies become their skeleton (each value
+//! replaced by a placeholder of its kind: `<string>`, `<email>`, `<uuid>`, `<date-time>`, 0,
+//! false). Other bodies are dropped. Pictures, styles, scripts, fonts and documents are not API
+//! and are left out.
+
+use craft_anything_engines::cdp::CdpEvent;
+use regex::Regex;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::sync::LazyLock;
+
+/// Most API responses whose bodies are read while a page loads.
+pub const MAX_BODIES: usize = 60;
+/// Largest body read (bytes); bigger ones keep their headers only.
+pub const MAX_BODY_BYTES: usize = 2 << 20;
+
+/// Header values that describe the format, never the person: kept as they are.
+const KEEP_VALUES: [&str; 5] = ["content-type", "accept", "content-encoding", "x-requested-with", "apollographql-client-name"];
+const API_MIME: [&str; 9] = ["json", "xml", "graphql", "protobuf", "grpc", "event-stream", "x-www-form-urlencoded", "msgpack", "multipart/form-data"];
+
+static FORMATS: LazyLock<Vec<(&'static str, Regex)>> = LazyLock::new(|| {
+    [
+        ("uuid", r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"),
+        ("date-time", r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$"),
+        ("date", r"^\d{4}-\d{2}-\d{2}$"),
+        ("email", r"^[^@\s]+@[^@\s]+\.[A-Za-z]{2,}$"),
+        ("uri", r"^https?://"),
+    ]
+    .into_iter()
+    .filter_map(|(k, p)| Regex::new(p).ok().map(|r| (k, r)))
+    .collect()
+});
+
+/// The same JSON with every value replaced by a placeholder of its kind.
+pub fn skeleton(v: &Value) -> Value {
+    fn go(v: &Value, depth: u32) -> Value {
+        if depth > 12 {
+            return Value::Null;
+        }
+        match v {
+            Value::Bool(_) => json!(false),
+            Value::Number(n) => {
+                if n.is_f64() {
+                    json!(0.5)
+                } else {
+                    json!(0)
+                }
+            }
+            Value::String(s) => {
+                let kind = if s.len() <= 256 { FORMATS.iter().find(|(_, r)| r.is_match(s)).map(|(k, _)| *k) } else { None };
+                json!(format!("<{}>", kind.unwrap_or("string")))
+            }
+            Value::Array(a) => Value::Array(a.first().map(|x| go(x, depth + 1)).into_iter().collect()),
+            Value::Object(o) => Value::Object(o.iter().take(200).map(|(k, x)| (k.clone(), go(x, depth + 1))).collect::<Map<_, _>>()),
+            Value::Null => Value::Null,
+        }
+    }
+    go(v, 0)
+}
+
+/// The address without its query values, user or fragment.
+pub fn redact_url(url: &str) -> String {
+    let no_fragment = url.split('#').next().unwrap_or_default();
+    let (base, query) = no_fragment.split_once('?').map_or((no_fragment, None), |(b, q)| (b, Some(q)));
+    let base = match base.split_once("://") {
+        Some((scheme, rest)) => {
+            let (authority, path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
+            let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+            if rest.contains('/') { format!("{scheme}://{host}/{path}") } else { format!("{scheme}://{host}") }
+        }
+        None => base.to_string(),
+    };
+    match query.filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let names: Vec<String> =
+                q.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();
+            format!("{base}?{}", names.join("&"))
+        }
+        None => base,
+    }
+}
+
+/// HAR headers from a CDP header map: names kept, values redacted but the format ones; a cookie
+/// header keeps only its name (so a cookie session is still seen); `Authorization` keeps its scheme.
+pub fn redact_headers(headers: &Value) -> Vec<Value> {
+    let mut out: Vec<Value> = headers
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(n, _)| !n.eq_ignore_ascii_case("set-cookie"))
+        .map(|(n, v)| {
+            let v = v.as_str().unwrap_or_default();
+            let lower = n.to_ascii_lowercase();
+            let value = if KEEP_VALUES.contains(&lower.as_str()) {
+                v.to_string()
+            } else if lower == "authorization" {
+                v.trim().split_once(' ').map_or_else(|| "<redacted>".to_string(), |(scheme, _)| format!("{scheme} <redacted>"))
+            } else {
+                "<redacted>".to_string()
+            };
+            json!({"name": n, "value": value})
+        })
+        .collect();
+    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+    out
+}
+
+/// A body's redacted text: the skeleton of JSON, form field names, nothing for anything else.
+pub fn redact_body(text: &str, mime: &str) -> Option<String> {
+    let t = text.trim();
+    if mime.contains("json") || t.starts_with('{') || t.starts_with('[') {
+        if let Ok(v) = serde_json::from_str::<Value>(t) {
+            return serde_json::to_string(&skeleton(&v)).ok();
+        }
+    }
+    if mime.contains("x-www-form-urlencoded") {
+        let names: Vec<String> = t.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();
+        return Some(names.join("&"));
+    }
+    None
+}
+
+/// The resource is API traffic (not a picture, style, script, font or the page itself).
+pub fn is_api(resource_type: &str, mime: &str, method: &str, url: &str) -> bool {
+    if !(url.starts_with("http://") || url.starts_with("https://") || url.starts_with("ws")) {
+        return false;
+    }
+    match resource_type {
+        "XHR" | "Fetch" | "EventSource" | "WebSocket" | "Ping" => return true,
+        "Document" | "Stylesheet" | "Image" | "Media" | "Font" | "Script" | "TextTrack" | "Manifest" => return false,
+        _ => {}
+    }
+    let mime = mime.to_ascii_lowercase();
+    API_MIME.iter().any(|m| mime.contains(m)) || method != "GET"
+}
+
+#[derive(Default)]
+struct Exchange {
+    url: String,
+    method: String,
+    resource: String,
+    req_headers: Value,
+    post: Option<String>,
+    has_post: bool,
+    status: u64,
+    status_text: String,
+    res_headers: Value,
+    mime: String,
+    started: f64,
+    done: bool,
+    frames: Vec<Value>,
+}
+
+fn exchanges(events: &[CdpEvent]) -> (Vec<String>, HashMap<String, Exchange>) {
+    let mut order = Vec::new();
+    let mut by_id: HashMap<String, Exchange> = HashMap::new();
+    let s = |v: &Value, p: &str| v.pointer(p).and_then(Value::as_str).unwrap_or_default().to_string();
+    for e in events {
+        let p = &e.params;
+        let id = s(p, "/requestId");
+        match e.method.as_str() {
+            "Network.requestWillBeSent" => {
+                if !by_id.contains_key(&id) {
+                    order.push(id.clone());
+                }
+                let x = by_id.entry(id).or_default();
+                x.url = s(p, "/request/url");
+                x.method = s(p, "/request/method");
+                x.resource = s(p, "/type");
+                x.req_headers = p.pointer("/request/headers").cloned().unwrap_or(Value::Null);
+                x.post = p.pointer("/request/postData").and_then(Value::as_str).map(String::from);
+                x.has_post = p.pointer("/request/hasPostData").and_then(Value::as_bool).unwrap_or(false);
+                x.started = p.get("wallTime").and_then(Value::as_f64).unwrap_or(0.0);
+            }
+            "Network.requestWillBeSentExtraInfo" => {
+                // the headers the browser really sent (cookies among them): names only are kept
+                if let (Some(x), Some(h)) = (by_id.get_mut(&id), p.get("headers").and_then(Value::as_object)) {
+                    let mut merged = x.req_headers.as_object().cloned().unwrap_or_default();
+                    for (k, v) in h {
+                        if !merged.keys().any(|m| m.eq_ignore_ascii_case(k)) {
+                            merged.insert(k.clone(), v.clone());
+                        }
+                    }
+                    x.req_headers = Value::Object(merged);
+                }
+            }
+            "Network.responseReceived" => {
+                if let Some(x) = by_id.get_mut(&id) {
+                    x.status = p.pointer("/response/status").and_then(Value::as_u64).unwrap_or(0);
+                    x.status_text = s(p, "/response/statusText");
+                    x.res_headers = p.pointer("/response/headers").cloned().unwrap_or(Value::Null);
+                    x.mime = s(p, "/response/mimeType");
+                    if x.resource.is_empty() {
+                        x.resource = s(p, "/type");
+                    }
+                }
+            }
+            "Network.loadingFinished" => {
+                if let Some(x) = by_id.get_mut(&id) {
+                    x.done = true;
+                }
+            }
+            "Network.webSocketCreated" => {
+                order.push(id.clone());
+                by_id.insert(id, Exchange { url: s(p, "/url"), method: "GET".into(), resource: "WebSocket".into(), ..Exchange::default() });
+            }
+            "Network.webSocketFrameSent" | "Network.webSocketFrameReceived" => {
+                if let Some(x) = by_id.get_mut(&id)
+                    && x.frames.len() < 200
+                {
+                    let data = s(p, "/response/payloadData");
+                    x.frames.push(json!({
+                        "type": if e.method.ends_with("Sent") { "send" } else { "receive" },
+                        "time": p.get("timestamp"),
+                        "opcode": p.pointer("/response/opcode"),
+                        "data": redact_body(&data, "application/json").unwrap_or_else(|| "<redacted>".into()),
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    (order, by_id)
+}
+
+/// Request ids of the API responses whose bodies are worth reading (finished, at most [`MAX_BODIES`]),
+/// and those whose request body the browser didn't include in its event.
+pub fn wanted(events: &[CdpEvent]) -> (Vec<String>, Vec<String>) {
+    let (order, by_id) = exchanges(events);
+    let api: Vec<&String> = order.iter().filter(|id| by_id.get(*id).is_some_and(|x| is_api(&x.resource, &x.mime, &x.method, &x.url))).collect();
+    let bodies = api.iter().filter(|id| by_id.get(**id).is_some_and(|x| x.done && x.resource != "WebSocket")).take(MAX_BODIES).map(|id| (*id).clone()).collect();
+    let posts = api.iter().filter(|id| by_id.get(**id).is_some_and(|x| x.has_post && x.post.is_none())).take(MAX_BODIES).map(|id| (*id).clone()).collect();
+    (bodies, posts)
+}
+
+/// The redacted HAR entries of the API requests among `events`. `bodies` and `posts` hold the
+/// response and request bodies read from the browser by request id (raw: redacted here).
+pub fn entries(events: &[CdpEvent], bodies: &HashMap<String, String>, posts: &HashMap<String, String>) -> Vec<Value> {
+    let (order, by_id) = exchanges(events);
+    let mut out = Vec::new();
+    for id in order {
+        let Some(x) = by_id.get(&id) else { continue };
+        if !is_api(&x.resource, &x.mime, &x.method, &x.url) {
+            continue;
+        }
+        let url = redact_url(&x.url);
+        let query: Vec<Value> = url
+            .split_once('?')
+            .map(|(_, q)| q.split('&').map(|p| json!({"name": p.split('=').next().unwrap_or_default(), "value": "<redacted>"})).collect())
+            .unwrap_or_default();
+        let req_mime = x
+            .req_headers
+            .as_object()
+            .and_then(|h| h.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-type")))
+            .and_then(|(_, v)| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let mut request = json!({"method": x.method, "url": url, "httpVersion": "HTTP/1.1", "cookies": [],
+            "headers": redact_headers(&x.req_headers), "queryString": query, "headersSize": -1, "bodySize": -1});
+        if let Some(text) = x.post.as_deref().or_else(|| posts.get(&id).map(String::as_str)) {
+            request["postData"] = json!({"mimeType": req_mime, "text": redact_body(text, &req_mime).unwrap_or_default()});
+        }
+        let mut content = json!({"size": -1, "mimeType": x.mime});
+        if let Some(text) = bodies.get(&id).and_then(|b| redact_body(b, &x.mime)) {
+            content["text"] = json!(text);
+        }
+        let started = chrono_like(x.started);
+        let mut entry = json!({
+            "startedDateTime": started, "time": 0, "_resourceType": x.resource.to_ascii_lowercase(),
+            "request": request,
+            "response": {"status": x.status, "statusText": x.status_text, "httpVersion": "HTTP/1.1", "cookies": [],
+                         "headers": redact_headers(&x.res_headers), "content": content, "redirectURL": "", "headersSize": -1, "bodySize": -1},
+            "cache": {}, "timings": {"send": 0, "wait": 0, "receive": 0},
+        });
+        if !x.frames.is_empty() {
+            entry["_webSocketMessages"] = Value::Array(x.frames.clone());
+        }
+        out.push(entry);
+    }
+    out
+}
+
+/// An ISO-8601 time from the browser's wall time (seconds since 1970), or empty.
+fn chrono_like(wall: f64) -> String {
+    if wall <= 0.0 {
+        return String::new();
+    }
+    let secs = wall as i64;
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    // civil-from-days (Howard Hinnant)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+/// A HAR 1.2 document of `entries`.
+pub fn document(entries: Vec<Value>) -> Value {
+    json!({"log": {"version": "1.2", "creator": {"name": "Craft Anything (redacted capture)", "version": env!("CARGO_PKG_VERSION")}, "entries": entries}})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(method: &str, params: Value) -> CdpEvent {
+        CdpEvent { method: method.into(), params, session_id: None }
+    }
+
+    #[test]
+    fn skeleton_keeps_kinds_not_values() {
+        let v = json!({"id": 7, "score": 1.5, "ok": true, "email": "a@b.co", "at": "2026-01-02T03:04:05Z", "tags": ["x", "y"], "n": null, "u": "https://x.io/a"});
+        assert_eq!(
+            skeleton(&v),
+            json!({"id": 0, "score": 0.5, "ok": false, "email": "<email>", "at": "<date-time>", "tags": ["<string>"], "n": null, "u": "<uri>"})
+        );
+    }
+
+    #[test]
+    fn addresses_and_headers_lose_their_values() {
+        assert_eq!(redact_url("https://u:p@api.x.io/v1/items?token=abc&q=1#frag"), "https://api.x.io/v1/items?token=%3Credacted%3E&q=%3Credacted%3E");
+        assert_eq!(redact_url("https://x.io"), "https://x.io");
+        let h = redact_headers(&json!({"Authorization": "Bearer secret", "Cookie": "sid=1", "Content-Type": "application/json", "Set-Cookie": "a=b", "X-Api-Key": "k"}));
+        assert_eq!(
+            h,
+            vec![
+                json!({"name": "Authorization", "value": "Bearer <redacted>"}),
+                json!({"name": "Content-Type", "value": "application/json"}),
+                json!({"name": "Cookie", "value": "<redacted>"}),
+                json!({"name": "X-Api-Key", "value": "<redacted>"}),
+            ]
+        );
+        assert_eq!(redact_body("email=a%40b.co&password=hunter2", "application/x-www-form-urlencoded").as_deref(), Some("email=%3Credacted%3E&password=%3Credacted%3E"));
+        assert_eq!(redact_body("<html>secret</html>", "text/html"), None);
+    }
+
+    #[test]
+    fn only_api_requests_become_entries_and_nothing_secret_is_kept() {
+        let events = vec![
+            ev("Network.requestWillBeSent", json!({"requestId": "1", "type": "Document", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/", "method": "GET", "headers": {}}})),
+            ev("Network.responseReceived", json!({"requestId": "1", "type": "Document", "response": {"status": 200, "mimeType": "text/html", "headers": {}}})),
+            ev("Network.requestWillBeSent", json!({"requestId": "2", "type": "Image", "request": {"url": "https://app.x.io/a.png", "method": "GET", "headers": {}}})),
+            ev("Network.requestWillBeSent", json!({"requestId": "3", "type": "Fetch", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/api/me?session=s3cr3t", "method": "GET", "headers": {"Authorization": "Bearer tok_SECRET"}}})),
+            ev("Network.requestWillBeSentExtraInfo", json!({"requestId": "3", "headers": {"Cookie": "sid=s3cr3t"}})),
+            ev("Network.responseReceived", json!({"requestId": "3", "type": "Fetch", "response": {"status": 200, "statusText": "OK", "mimeType": "application/json", "headers": {"Content-Type": "application/json", "Set-Cookie": "sid=s3cr3t"}}})),
+            ev("Network.loadingFinished", json!({"requestId": "3"})),
+            ev("Network.requestWillBeSent", json!({"requestId": "4", "type": "XHR", "request": {"url": "https://app.x.io/api/login", "method": "POST", "hasPostData": true, "headers": {"Content-Type": "application/json"}}})),
+            ev("Network.responseReceived", json!({"requestId": "4", "type": "XHR", "response": {"status": 201, "mimeType": "application/json", "headers": {}}})),
+            ev("Network.loadingFinished", json!({"requestId": "4"})),
+        ];
+        let (bodies, posts) = wanted(&events);
+        assert_eq!(bodies, vec!["3".to_string(), "4".to_string()]);
+        assert_eq!(posts, vec!["4".to_string()]);
+        let b = HashMap::from([("3".to_string(), r#"{"name":"Alice Smith","email":"alice@x.io","id":42}"#.to_string())]);
+        let p = HashMap::from([("4".to_string(), r#"{"email":"alice@x.io","password":"hunter2"}"#.to_string())]);
+        let es = entries(&events, &b, &p);
+        assert_eq!(es.len(), 2);
+        assert_eq!(es[0]["request"]["url"], "https://app.x.io/api/me?session=%3Credacted%3E");
+        assert_eq!(es[0]["startedDateTime"], "2023-11-14T22:13:20Z");
+        let body: Value = serde_json::from_str(es[0]["response"]["content"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body, json!({"name": "<string>", "email": "<email>", "id": 0}));
+        assert!(es[0]["request"]["headers"].as_array().unwrap().iter().any(|h| h["name"] == "Cookie"));
+        let req: Value = serde_json::from_str(es[1]["request"]["postData"]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(req, json!({"email": "<email>", "password": "<string>"}));
+        let all = serde_json::to_string(&document(es)).unwrap();
+        for secret in ["s3cr3t", "tok_SECRET", "Alice", "alice@x.io", "hunter2", "42"] {
+            assert!(!all.contains(secret), "{secret} leaked");
+        }
+    }
+}

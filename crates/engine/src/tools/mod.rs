@@ -65,6 +65,7 @@ pub mod web_common;
 // Browser (CDP) tools: passive inspection, bundle analysis, screenshots, comparisons, walkthroughs.
 pub mod browser_tools;
 // Websites as targets: a browser this session starts, page capture for rebuilding.
+pub mod web_har;
 pub mod website_tools;
 // Saved sign-ins for websites, made by the person in a visible window.
 pub mod site_sign_in;
