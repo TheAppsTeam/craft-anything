@@ -113,10 +113,10 @@ pub fn redact_headers(headers: &Value) -> Vec<Value> {
 /// A body's redacted text: the skeleton of JSON, form field names, nothing for anything else.
 pub fn redact_body(text: &str, mime: &str) -> Option<String> {
     let t = text.trim();
-    if mime.contains("json") || t.starts_with('{') || t.starts_with('[') {
-        if let Ok(v) = serde_json::from_str::<Value>(t) {
-            return serde_json::to_string(&skeleton(&v)).ok();
-        }
+    if (mime.contains("json") || t.starts_with('{') || t.starts_with('['))
+        && let Ok(v) = serde_json::from_str::<Value>(t)
+    {
+        return serde_json::to_string(&skeleton(&v)).ok();
     }
     if mime.contains("x-www-form-urlencoded") {
         let names: Vec<String> = t.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();

@@ -92,6 +92,8 @@ impl Worker {
                     }
                 }
                 self.capture_routes(ws, &url, &widths)?;
+                // The API its pages talked to (a SaaS's above all), described by RevIn when installed.
+                self.revin_site_api(ws)?;
                 if deep {
                     self.how_it_works(ws, &url)?;
                 }

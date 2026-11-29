@@ -11,6 +11,7 @@ use super::artifact_tools::{create_absent_dir, write_new_file};
 use super::browser_tools::{browser_env, cleanup, deadline};
 use super::native_common::spec;
 use super::site_sign_in;
+use super::web_har;
 use super::web_common::{self, Browser, LaunchOptions, ProfileChoice};
 use crate::tool::{Caller, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE};
@@ -85,6 +86,9 @@ pub struct SiteBrowser {
     pub url: Mutex<String>,
     /// What went wrong while the last page opened ([`page_health`]); web_site_capture records it.
     pub health: Mutex<Value>,
+    /// The API requests the last page made while it opened, as redacted HAR entries
+    /// ([`web_har`]); web_site_capture writes them to `network.har`.
+    pub network: Mutex<Vec<Value>>,
     /// The site key whose saved sign-in this browser started with; `None`: a fresh private profile.
     pub signed_in: Option<String>,
     /// Revision of the saved profile copied at launch; `None` for a fresh profile.
@@ -188,6 +192,7 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
                 version: b.version.clone(),
                 url: Mutex::new(String::new()),
                 health: Mutex::new(Value::Null),
+                network: Mutex::new(Vec::new()),
                 signed_in: want.clone(),
                 sign_in_revision: revision,
                 _owner: Mutex::new(b),
@@ -199,9 +204,15 @@ fn web_site_open(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolErr
     drop(reservation);
     ctx.report(None, format!("Loading {url}…"));
     let mut client = page_client(&site, &dl)?;
-    let r = navigate(&mut client, &url, p.width, p.height, p.settle_ms, &dl).and_then(|health| Ok((health, page_facts(&mut client, &dl)?)));
+    // Clean room keeps what a visitor sees: the page's requests aren't recorded.
+    let record_api = !ctx.session.clean_room();
+    let r = navigate_recording(&mut client, &url, p.width, p.height, p.settle_ms, record_api, &dl)
+        .and_then(|(health, api)| Ok((health, api, page_facts(&mut client, &dl)?)));
     cleanup(&mut client, &dl);
-    let (health, facts) = r?;
+    let (health, api, facts) = r?;
+    if let Ok(mut n) = site.network.lock() {
+        *n = api;
+    }
     let final_url = facts.get("url").and_then(Value::as_str).unwrap_or(&url).to_string();
     if let Ok(mut u) = site.url.lock() {
         u.clone_from(&final_url);
@@ -343,6 +354,20 @@ fn set_viewport(client: &mut CdpClient, width: u32, height: u32, dl: &Deadline) 
 
 /// Open `url` and wait for it to settle; returns what went wrong while it loaded ([`page_health`]).
 pub(crate) fn navigate(client: &mut CdpClient, url: &str, width: u32, height: u32, settle_ms: u64, dl: &Deadline) -> Result<Value, ToolError> {
+    navigate_recording(client, url, width, height, settle_ms, false, dl).map(|(health, _)| health)
+}
+
+/// [`navigate`], and with `record_api` also the API requests the page made, as redacted HAR
+/// entries ([`web_har::entries`]): the bodies are read from the browser before it forgets them.
+pub(crate) fn navigate_recording(
+    client: &mut CdpClient,
+    url: &str,
+    width: u32,
+    height: u32,
+    settle_ms: u64,
+    record_api: bool,
+    dl: &Deadline,
+) -> Result<(Value, Vec<Value>), ToolError> {
     client.call("Page.enable", json!({}), None, dl)?;
     // Errors and failed requests are read from the browser's own events; a browser that refuses
     // one of these still loads the page.
@@ -375,10 +400,42 @@ pub(crate) fn navigate(client: &mut CdpClient, url: &str, width: u32, height: u3
     let settle = Deadline::new(Duration::from_millis(settle_ms.min(30_000)), crate::tool::CancelToken::default());
     client.pump_until(&settle)?;
     keep(client.take_events());
+    let api = if record_api { api_entries(client, &seen, dl) } else { Vec::new() };
     for domain in ["Network.disable", "Log.disable"] {
         let _ = client.call(domain, json!({}), None, dl);
     }
-    Ok(page_health(&seen))
+    Ok((page_health(&seen), api))
+}
+
+/// The page's API requests among `events` as redacted HAR entries, their bodies read from the
+/// browser while it still holds them (a body it can't give is left out, the request is kept).
+fn api_entries(client: &mut CdpClient, events: &[CdpEvent], dl: &Deadline) -> Vec<Value> {
+    let (want_bodies, want_posts) = web_har::wanted(events);
+    let mut bodies = std::collections::HashMap::new();
+    for id in want_bodies {
+        if dl.expired() {
+            break;
+        }
+        let Ok(r) = client.call("Network.getResponseBody", json!({"requestId": id}), None, dl) else { continue };
+        let Some(body) = r.get("body").and_then(Value::as_str) else { continue };
+        let text = if r.get("base64Encoded").and_then(Value::as_bool) == Some(true) {
+            web_common::b64_decode(body).ok().and_then(|b| String::from_utf8(b).ok())
+        } else {
+            Some(body.to_string())
+        };
+        if let Some(t) = text.filter(|t| t.len() <= web_har::MAX_BODY_BYTES) {
+            bodies.insert(id, t);
+        }
+    }
+    let mut posts = std::collections::HashMap::new();
+    for id in want_posts {
+        if let Ok(r) = client.call("Network.getRequestPostData", json!({"requestId": id}), None, dl)
+            && let Some(t) = r.get("postData").and_then(Value::as_str)
+        {
+            posts.insert(id, t.to_string());
+        }
+    }
+    web_har::entries(events, &bodies, &posts)
 }
 
 /// Most browser events read for a page's health (a busy page sends thousands of network events).
@@ -941,6 +998,14 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
     write_new_file(&out, &["README.md".into()], readme.as_bytes()).map_err(ToolError::invalid)?;
     let capture_json = serde_json::to_vec_pretty(&blueprint).map_err(|e| ToolError::internal(e.to_string()))?;
     write_new_file(&out, &["capture.json".into()], &capture_json).map_err(ToolError::invalid)?;
+    // The API the page used while it opened, structure only (never in clean room).
+    let api = if visitor { Vec::new() } else { site.network.lock().map(|n| n.clone()).unwrap_or_default() };
+    let mut files = vec!["README.md", "capture.json"];
+    if !api.is_empty() {
+        let har = serde_json::to_vec_pretty(&web_har::document(api.clone())).map_err(|e| ToolError::internal(e.to_string()))?;
+        write_new_file(&out, &[NETWORK_HAR.into()], &har).map_err(ToolError::invalid)?;
+        files.push(NETWORK_HAR);
+    }
 
     let summary = format!(
         "Captured {shown}: {} screenshot(s), {} outline items, {} headings, {images} images, {} links, {} forms → {}.",
@@ -962,7 +1027,8 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
             "html_bytes": html_bytes,
             "counts": {"outline": n("outline"), "headings": n("headings"), "links": n("links"), "forms": n("forms"), "images": images},
             "design": blueprint.get("design"),
-            "files": ["README.md", "capture.json"],
+            "files": files,
+            "api_requests": api.len(),
             "signed_in": signed_in,
             "signed_in_site": site.signed_in,
             "sign_in_page": sign_in_page,
@@ -985,6 +1051,9 @@ fn web_site_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, Tool
         .build()?;
     Ok(ToolOutput::evidence(ev))
 }
+
+/// Where web_site_capture writes the page's API requests (redacted HAR), in its folder.
+pub const NETWORK_HAR: &str = "network.har";
 
 /// Said when a page captured signed out asks for a password.
 const SIGN_IN_HINT: &str =

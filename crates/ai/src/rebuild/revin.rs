@@ -21,6 +21,10 @@ pub(super) const REVIN_DIR: &str = "revin";
 const SWIFT_TOOL: &str = "revin_recover_swift";
 const ANDROID_TOOL: &str = "revin_recover_android";
 const SIMULATOR_TOOL: &str = "revin_run_simulator";
+const API_TOOL: &str = "revin_reverse_api";
+/// Where RevIn's description of a website's API goes, under [`REVIN_DIR`] (and, for an app, under
+/// [`DYNAMIC_DIR`]).
+pub(super) const API_DIR: &str = "api";
 /// Where the original's screens from the Simulator go, under [`REVIN_DIR`].
 pub(super) const DYNAMIC_DIR: &str = "dynamic";
 /// Where an iOS rebuild starts from RevIn's recovered package, under the app folder.
@@ -62,7 +66,9 @@ read one's code with native_function_pseudocode at that address before writing i
 In capture/revin/dynamic/probe, tap_NN_MM.json says what pressing each control of the original does \
 (what opens, the title after, the texts that appear), with a picture: make the same press do the same. \
 network.json lists the requests the original made, defaults.json its UserDefaults keys and their types, files.json the files it wrote: \
-use the same keys and file names. Craft's check presses the build's controls the same way and compares.\n  \
+use the same keys and file names. When capture/revin/dynamic/api/ exists, it is the API the original talked to, read from that traffic \
+(API_REPORT.json and openapi.json: endpoints, path and query parameters, request and response JSON schemas, the auth scheme; never values): \
+call the same endpoints with the same shapes. Craft's check presses the build's controls the same way and compares.\n  \
 capture/revin/swift/Extras/ holds the original's watch app and widgets, recovered and building, should they be asked for.\n  \
 For the app's own pictures and sounds, revin_extract_media copies them out as they are (it adds nothing); \
 don't take findings from revin_hunt_hidden, revin_explore_agents or revin_security_audit as facts about the app: \
@@ -199,6 +205,13 @@ fn dynamic_line(dir: &Path) -> String {
     }
     if v["network"].is_object() {
         bits.push(format!("the app made {} request(s) (probe/network.json)", n(&v["network"]["requests"])));
+        if v["network"]["api"].is_object() {
+            bits.push(format!(
+                "RevIn read the API it talked to: {} endpoint(s) of its own, {} with a response schema (api/API_REPORT.json, api/openapi.json)",
+                n(&v["network"]["api"]["endpoints"]),
+                n(&v["network"]["api"]["with_response_schema"])
+            ));
+        }
     }
     if v["app_data"].is_object() {
         bits.push(format!(
@@ -226,7 +239,55 @@ fn report_line(dir: &Path) -> String {
     )
 }
 
+/// The brief's line on a website's API (RevIn's `API_REPORT.json` in `dir`), if RevIn read one.
+pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
+    let v: Value = serde_json::from_slice(&std::fs::read(dir.join("API_REPORT.json")).ok()?).ok()?;
+    let s = &v["summary"];
+    let own = s["own_endpoints"].as_u64().unwrap_or(0);
+    if own == 0 {
+        return None;
+    }
+    let auth = v["auth"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; ")).unwrap_or_default();
+    Some(format!(
+        "While its pages opened, the site talked to its own API: {own} endpoint(s), {} with a response schema{}. \
+capture/{REVIN_DIR}/{API_DIR}/ describes it (API.md to read, openapi.json and API_REPORT.json for the paths, parameters and JSON shapes; \
+structure only, no values{}). Build the same calls with the same shapes; where the build can't reach that service, \
+serve the same shapes from a local stand-in rather than inventing others.",
+        s["with_response_schema"].as_u64().unwrap_or(0),
+        if auth.is_empty() { String::new() } else { format!(", auth: {auth}") },
+        if dir.join("api_client.py").exists() { "; api_client.py is a client of exactly those calls" } else { "" }
+    ))
+}
+
 impl Worker {
+    /// A website's (or SaaS's) API, from the requests its pages made while captured (the
+    /// `network.har` files web_site_capture wrote): RevIn's reverse-api, when the module is
+    /// installed. A failure is said in the feed, never fatal.
+    pub(super) fn revin_site_api(&mut self, ws: &mut Workspace) -> Result<(), ToolError> {
+        if self.engine.registry().get(API_TOOL).is_none() {
+            return Ok(());
+        }
+        let capture = ws.capture_dir();
+        let any_har = capture.join(craft_anything_engine::tools::website_tools::NETWORK_HAR).exists()
+            || std::fs::read_dir(capture.join("routes"))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| e.path().join(craft_anything_engine::tools::website_tools::NETWORK_HAR).exists());
+        if !any_har {
+            return Ok(());
+        }
+        self.step(ws, Step::Study, Status::Inspecting, "RevIn is reading the API the site talked to…")?;
+        let out = capture.join(REVIN_DIR).join(API_DIR);
+        if out.exists() {
+            std::fs::remove_dir_all(&out).map_err(|e| ToolError::io(out.display(), e))?;
+        }
+        if let Err(e) = self.call(API_TOOL, json!({"input": capture.display().to_string(), "output": out.display().to_string(), "client": true})) {
+            self.step(ws, Step::Study, Status::Inspecting, &format!("RevIn couldn't read the site's API: {}", e.message))?;
+        }
+        Ok(())
+    }
+
     /// Deep-mode study of a local target with RevIn, when it's installed and the target is one it
     /// reads. Returns the notes' section (empty when RevIn has nothing to do here). A RevIn failure
     /// is said in the notes, never fatal: the builder still has Craft's own tools.
@@ -433,5 +494,35 @@ mod tests {
         .unwrap();
         let line = dynamic_line(d.path());
         assert!(line.contains("pressed 13") && line.contains("4 UserDefaults") && line.contains("0 request"), "{line}");
+    }
+
+    #[test]
+    fn the_apps_api_is_named_when_revin_read_one() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(
+            d.path().join("DYNAMIC_REPORT.json"),
+            br#"{"network": {"requests": 8, "api": {"endpoints": 2, "with_response_schema": 1, "report": "api/API_REPORT.json"}}}"#,
+        )
+        .unwrap();
+        let line = dynamic_line(d.path());
+        assert!(line.contains("2 endpoint(s) of its own, 1 with a response schema (api/API_REPORT.json"), "{line}");
+        assert!(ROUTING_BRIEF.contains("capture/revin/dynamic/api/"));
+    }
+
+    #[test]
+    fn a_sites_api_reaches_the_brief_only_when_it_has_endpoints_of_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(site_api_brief(d.path()).is_none());
+        std::fs::write(d.path().join("API_REPORT.json"), br#"{"summary": {"own_endpoints": 0}, "auth": []}"#).unwrap();
+        assert!(site_api_brief(d.path()).is_none());
+        std::fs::write(
+            d.path().join("API_REPORT.json"),
+            br#"{"summary": {"own_endpoints": 5, "with_response_schema": 4}, "auth": ["bearer token (Authorization: Bearer)", "cookie session"]}"#,
+        )
+        .unwrap();
+        std::fs::write(d.path().join("api_client.py"), b"").unwrap();
+        let line = site_api_brief(d.path()).unwrap();
+        assert!(line.contains("5 endpoint(s), 4 with a response schema, auth: bearer token (Authorization: Bearer); cookie session"), "{line}");
+        assert!(line.contains("capture/revin/api/") && line.contains("api_client.py"), "{line}");
     }
 }

@@ -209,6 +209,9 @@ impl TargetKind for WebsiteKind {
                 states.join(", ")
             ));
         }
+        if let Some(line) = crate::rebuild::revin::site_api_brief(&cx.ws.capture_dir().join(crate::rebuild::revin::REVIN_DIR).join(crate::rebuild::revin::API_DIR)) {
+            out.push(line);
+        }
         // Craft Anything serves the built folder itself, so outside it there was nothing to run (#1590).
         if !cx.ws.manifest.own_project() {
             out.push(HOW_TO_RUN.into());
