@@ -210,6 +210,34 @@ pub fn compare(original: &[Screen], build: &[Screen]) -> (String, Vec<Claim>) {
     (note, claims)
 }
 
+/// The app's own API calls in a RevIn run's folder (`api/API_REPORT.json`, third-party services
+/// left out), as `METHOD /path/{param}`: the host aside, as a build may use a stand-in.
+pub fn api_calls(dir: &Path) -> BTreeSet<String> {
+    let Some(v) = std::fs::read(dir.join("api").join("API_REPORT.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+        return BTreeSet::new();
+    };
+    v["endpoints"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|e| e["third_party"] != true)
+        .filter_map(|e| Some(format!("{} {}", e["method"].as_str()?, e["path"].as_str()?)))
+        .collect()
+}
+
+/// The claim that the build makes the original's API calls (none when the original made none).
+pub fn compare_api(original: &BTreeSet<String>, build: &BTreeSet<String>) -> Option<Claim> {
+    if original.is_empty() {
+        return None;
+    }
+    let missing: Vec<&str> = original.iter().filter(|c| !build.contains(*c)).map(String::as_str).collect();
+    Some(Claim::new(
+        "The build makes the original's API calls",
+        missing.is_empty(),
+        format!("{} of {} not made: {}", missing.len(), original.len(), missing.iter().take(6).copied().collect::<Vec<_>>().join(", ")),
+    ))
+}
+
 /// Have RevIn run the build `app` tab by tab and compare it with the original's run. Empty when
 /// Study didn't run the original.
 pub fn tabs_note(cx: &CheckCx, app: &Path, dir: &Path) -> (String, Vec<Claim>) {
@@ -236,6 +264,7 @@ pub fn tabs_note(cx: &CheckCx, app: &Path, dir: &Path) -> (String, Vec<Claim>) {
         note.push_str(&tap_note);
         claims.extend(tap_claims);
     }
+    claims.extend(compare_api(&api_calls(&original_dir), &api_calls(&out)));
     (note, claims)
 }
 
@@ -277,6 +306,32 @@ mod tests {
         write_screen(&b, 1, "History", json!([]));
         let (_, claims) = compare(&original, &screens(&b));
         assert!(claims.iter().all(|c| c.passed), "{claims:?}");
+    }
+}
+
+#[cfg(test)]
+mod api_tests {
+    use super::*;
+
+    #[test]
+    fn the_builds_api_calls_are_compared_with_the_originals() {
+        let (o, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert!(compare_api(&api_calls(o.path()), &api_calls(b.path())).is_none());
+        let report = |eps: Value| serde_json::to_vec(&json!({"endpoints": eps})).unwrap();
+        std::fs::create_dir_all(o.path().join("api")).unwrap();
+        std::fs::write(
+            o.path().join("api/API_REPORT.json"),
+            report(json!([{"method": "GET", "path": "/api/tags", "third_party": false},
+                          {"method": "POST", "path": "/api/chat", "third_party": false},
+                          {"method": "POST", "path": "/g/collect", "third_party": true}])),
+        )
+        .unwrap();
+        let c = compare_api(&api_calls(o.path()), &api_calls(b.path())).unwrap();
+        assert!(!c.passed && c.detail.starts_with("2 of 2 not made"), "{}", c.detail);
+        std::fs::create_dir_all(b.path().join("api")).unwrap();
+        std::fs::write(b.path().join("api/API_REPORT.json"), report(json!([{"method": "GET", "path": "/api/tags"}, {"method": "POST", "path": "/api/chat"}])))
+            .unwrap();
+        assert!(compare_api(&api_calls(o.path()), &api_calls(b.path())).unwrap().passed);
     }
 }
 

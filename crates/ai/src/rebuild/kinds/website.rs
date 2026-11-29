@@ -209,7 +209,9 @@ impl TargetKind for WebsiteKind {
                 states.join(", ")
             ));
         }
-        if let Some(line) = crate::rebuild::revin::site_api_brief(&cx.ws.capture_dir().join(crate::rebuild::revin::REVIN_DIR).join(crate::rebuild::revin::API_DIR)) {
+        if let Some(line) =
+            crate::rebuild::revin::site_api_brief(&cx.ws.capture_dir().join(crate::rebuild::revin::REVIN_DIR).join(crate::rebuild::revin::API_DIR))
+        {
             out.push(line);
         }
         // Craft Anything serves the built folder itself, so outside it there was nothing to run (#1590).
@@ -516,6 +518,25 @@ pub fn page_claims(page: &str, original: &Value, built: &Value) -> Vec<Claim> {
         out.push(Claim::new(format!("{page} has the original's landmarks"), missing.is_empty(), format!("missing: {}", missing.join(", "))));
     }
     out
+}
+
+/// Whether the build's page makes the original's API calls (`network.har` of each capture, compared
+/// by method and path template; hosts aside, since the build is served elsewhere). `None` when the
+/// original's page made none.
+pub fn api_claim(page: &str, original: &Path, built: &Path) -> Option<Claim> {
+    use craft_anything_engine::tools::{web_har, website_tools::NETWORK_HAR};
+    let theirs = web_har::api_calls(&read_json(&original.join(NETWORK_HAR))?);
+    if theirs.is_empty() {
+        return None;
+    }
+    let ours = read_json(&built.join(NETWORK_HAR)).map(|h| web_har::api_calls(&h)).unwrap_or_default();
+    let missing: Vec<&String> = theirs.iter().filter(|c| !ours.contains(*c)).collect();
+    let detail = if missing.is_empty() {
+        format!("all {} call(s)", theirs.len())
+    } else {
+        format!("{} of {} not made: {}", missing.len(), theirs.len(), missing.iter().take(6).map(|c| c.as_str()).collect::<Vec<_>>().join(", "))
+    };
+    Some(Claim::new(format!("{page} makes the original's API calls"), missing.is_empty(), detail))
 }
 
 /// A `#rrggbb` or `#rrggbbaa` colour as (r, g, b, a).
@@ -851,6 +872,7 @@ impl Check for WebVisualCheck {
             // The page's words, parts and measured design too: a build can look alike and still
             // miss words, or get the padding, colours and fonts wrong at some width.
             let page = if dir.is_empty() { "The start page".to_string() } else { name.clone() };
+            claims.extend(api_claim(&page, &original, &built));
             let text = match (read_json(&original.join("capture.json")), read_json(&built.join("capture.json"))) {
                 (Some(o), Some(b)) => {
                     claims.extend(page_claims(&page, &o, &b));
@@ -889,6 +911,24 @@ impl Check for WebVisualCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_api_claim_names_the_calls_the_build_doesnt_make() {
+        let (o, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        assert!(api_claim("The start page", o.path(), b.path()).is_none());
+        let har = |calls: &[(&str, &str)]| {
+            serde_json::to_vec(&json!({"log": {"entries": calls.iter().map(|(m, u)| json!({"request": {"method": m, "url": u}})).collect::<Vec<_>>()}}))
+                .unwrap()
+        };
+        std::fs::write(o.path().join("network.har"), har(&[("GET", "https://app.x.io/api/items/1"), ("POST", "https://app.x.io/api/events")])).unwrap();
+        let c = api_claim("The start page", o.path(), b.path()).unwrap();
+        assert!(!c.passed && c.detail.contains("2 of 2 not made"), "{}", c.detail);
+        std::fs::write(b.path().join("network.har"), har(&[("GET", "http://127.0.0.1:9/api/items/77")])).unwrap();
+        let c = api_claim("The start page", o.path(), b.path()).unwrap();
+        assert!(!c.passed && c.detail == "1 of 2 not made: POST /api/events", "{}", c.detail);
+        std::fs::write(b.path().join("network.har"), har(&[("GET", "http://127.0.0.1:9/api/items/77"), ("POST", "http://127.0.0.1:9/api/events")])).unwrap();
+        assert!(api_claim("The start page", o.path(), b.path()).unwrap().passed);
+    }
 
     #[test]
     fn rgba_rejects_non_hex_digits() {

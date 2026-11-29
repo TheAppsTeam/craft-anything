@@ -11,8 +11,8 @@ use super::artifact_tools::{create_absent_dir, write_new_file};
 use super::browser_tools::{browser_env, cleanup, deadline};
 use super::native_common::spec;
 use super::site_sign_in;
-use super::web_har;
 use super::web_common::{self, Browser, LaunchOptions, ProfileChoice};
+use super::web_har;
 use crate::tool::{Caller, Ctx, Effects, Requires, ToolOutput, ToolSpec, Toolset, parse_params, schema_of};
 use craft_anything_engines::cdp::{self, CdpClient, CdpEvent, Deadline, Endpoint, PAGE_MAX_MESSAGE};
 use craft_anything_evidence::{Authority, Confidence, Coverage, ErrorCode, EvidenceBuilder, Limitation, Location, Subject, ToolError, sha256_hex};
@@ -606,6 +606,15 @@ fn settle(client: &mut CdpClient, ms: u64) -> Result<(), ToolError> {
     Ok(())
 }
 
+/// [`settle`], keeping the network events (for the API the page's controls call).
+fn settle_net(client: &mut CdpClient, ms: u64, net: &mut Vec<CdpEvent>) -> Result<(), ToolError> {
+    let d = Deadline::new(Duration::from_millis(ms), crate::tool::CancelToken::default());
+    client.pump_until(&d)?;
+    let room = MAX_HEALTH_EVENTS.saturating_sub(net.len());
+    net.extend(client.take_events().into_iter().filter(|e| e.method.starts_with("Network.")).take(room));
+    Ok(())
+}
+
 /// What a click changed, in plain words, from the state before and after.
 fn state_change(before: &Value, after: &Value) -> Vec<&'static str> {
     let mut out = Vec::new();
@@ -639,10 +648,16 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
     let site = open_site(ctx, &dl)?;
     let out = create_absent_dir(&p.output_directory)?;
     let mut client = page_client(&site, &dl)?;
-    let r = (|| -> Result<(String, Vec<Value>, usize), ToolError> {
+    // The API calls the controls make (a SaaS loads most of its data this way); not in clean room.
+    let record_api = !ctx.session.clean_room();
+    let mut net: Vec<CdpEvent> = Vec::new();
+    let r = (|| -> Result<(String, Vec<Value>, usize, Vec<Value>), ToolError> {
         client.call("Page.enable", json!({}), None, &dl)?;
+        if record_api {
+            let _ = client.call("Network.enable", json!({}), None, &dl);
+        }
         set_viewport(&mut client, p.width, 900, &dl)?;
-        settle(&mut client, 500)?;
+        settle_net(&mut client, 500, &mut net)?;
         let start = eval(&mut client, "location.href", &dl)?.as_str().unwrap_or_default().to_string();
         let found = eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl)?;
         let found = found.as_array().cloned().unwrap_or_default();
@@ -658,7 +673,7 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             if eval(&mut client, &CLICK_STATE_JS.replace("__I__", &i), &dl)? != true {
                 continue;
             }
-            settle(&mut client, 700)?;
+            settle_net(&mut client, 700, &mut net)?;
             let after = eval(&mut client, &STATE_JS.replace("__I__", &i), &dl).unwrap_or(Value::Null);
             let changed = state_change(&before, &after);
             let mut row = json!({"index": n, "kind": c.get("kind"), "label": c.get("label"), "changed": changed});
@@ -676,6 +691,9 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             press_escape(&mut client, &dl);
             if after["url"].as_str().is_some_and(|u| u != start) {
                 let _ = navigate(&mut client, &start, p.width, 900, 800, &dl)?;
+                if record_api {
+                    let _ = client.call("Network.enable", json!({}), None, &dl);
+                }
                 // The page reloaded: its marks are gone, so mark the toggles again.
                 let _ = eval(&mut client, &FIND_STATES_JS.replace("__MAX__", &p.max_states.to_string()), &dl);
             } else if after["expanded"] == "true" || after["open"] == true {
@@ -683,15 +701,27 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
             } else if changed.contains(&"tab selected") {
                 let _ = eval(&mut client, &RESELECT_TAB_JS.replace("__I__", &i), &dl);
             }
-            settle(&mut client, 300)?;
+            settle_net(&mut client, 300, &mut net)?;
             states.push(row);
         }
-        Ok((start, states, found.len()))
+        let api = if record_api {
+            settle_net(&mut client, 300, &mut net)?;
+            let api = api_entries(&mut client, &net, &dl);
+            let _ = client.call("Network.disable", json!({}), None, &dl);
+            api
+        } else {
+            Vec::new()
+        };
+        Ok((start, states, found.len(), api))
     })();
     cleanup(&mut client, &dl);
-    let (start, states, found) = r?;
+    let (start, states, found, api) = r?;
     let json_bytes = serde_json::to_vec_pretty(&json!({"url": start, "width": p.width, "states": states})).map_err(|e| ToolError::internal(e.to_string()))?;
     write_new_file(&out, &["states.json".into()], &json_bytes).map_err(ToolError::invalid)?;
+    if !api.is_empty() {
+        let har = serde_json::to_vec_pretty(&web_har::document(api.clone())).map_err(|e| ToolError::internal(e.to_string()))?;
+        write_new_file(&out, &[NETWORK_HAR.into()], &har).map_err(ToolError::invalid)?;
+    }
     let shown = shown_url(&start);
     let pictured = states.iter().filter(|s| s.get("file").is_some()).count();
     let summary = if found == 0 {
@@ -706,7 +736,7 @@ fn web_page_states_capture(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutpu
         browser_env(ctx.session.clean_room(), &browser),
     )
     .params(json!({"max_states": p.max_states, "width": p.width}))
-    .result(json!({"url": start, "found": found, "states": states, "folder": out.display().to_string()}))
+    .result(json!({"url": start, "found": found, "states": states, "folder": out.display().to_string(), "api_requests": api.len()}))
     .summary(summary)
     .confidence(Confidence::Observed)
     .authority(Authority::OurRun)

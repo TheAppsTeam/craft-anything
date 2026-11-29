@@ -239,6 +239,20 @@ fn report_line(dir: &Path) -> String {
     )
 }
 
+/// A `network.har` from web_site_capture or web_page_states_capture somewhere in the capture (its
+/// pages, routes and opened states), RevIn's own output aside.
+fn has_network_har(dir: &Path, depth: u32) -> bool {
+    if dir.join(craft_anything_engine::tools::website_tools::NETWORK_HAR).is_file() {
+        return true;
+    }
+    depth < 3
+        && std::fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| e.file_name() != REVIN_DIR && e.path().is_dir() && has_network_har(&e.path(), depth + 1))
+}
+
 /// The brief's line on a website's API (RevIn's `API_REPORT.json` in `dir`), if RevIn read one.
 pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
     let v: Value = serde_json::from_slice(&std::fs::read(dir.join("API_REPORT.json")).ok()?).ok()?;
@@ -268,13 +282,7 @@ impl Worker {
             return Ok(());
         }
         let capture = ws.capture_dir();
-        let any_har = capture.join(craft_anything_engine::tools::website_tools::NETWORK_HAR).exists()
-            || std::fs::read_dir(capture.join("routes"))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|e| e.path().join(craft_anything_engine::tools::website_tools::NETWORK_HAR).exists());
-        if !any_har {
+        if !has_network_har(&capture, 0) {
             return Ok(());
         }
         self.step(ws, Step::Study, Status::Inspecting, "RevIn is reading the API the site talked to…")?;

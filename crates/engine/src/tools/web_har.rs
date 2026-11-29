@@ -119,7 +119,8 @@ pub fn redact_body(text: &str, mime: &str) -> Option<String> {
         return serde_json::to_string(&skeleton(&v)).ok();
     }
     if mime.contains("x-www-form-urlencoded") {
-        let names: Vec<String> = t.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();
+        let names: Vec<String> =
+            t.split('&').filter(|p| !p.is_empty()).map(|p| format!("{}=%3Credacted%3E", p.split('=').next().unwrap_or_default())).collect();
         return Some(names.join("&"));
     }
     None
@@ -233,7 +234,8 @@ fn exchanges(events: &[CdpEvent]) -> (Vec<String>, HashMap<String, Exchange>) {
 pub fn wanted(events: &[CdpEvent]) -> (Vec<String>, Vec<String>) {
     let (order, by_id) = exchanges(events);
     let api: Vec<&String> = order.iter().filter(|id| by_id.get(*id).is_some_and(|x| is_api(&x.resource, &x.mime, &x.method, &x.url))).collect();
-    let bodies = api.iter().filter(|id| by_id.get(**id).is_some_and(|x| x.done && x.resource != "WebSocket")).take(MAX_BODIES).map(|id| (*id).clone()).collect();
+    let bodies =
+        api.iter().filter(|id| by_id.get(**id).is_some_and(|x| x.done && x.resource != "WebSocket")).take(MAX_BODIES).map(|id| (*id).clone()).collect();
     let posts = api.iter().filter(|id| by_id.get(**id).is_some_and(|x| x.has_post && x.post.is_none())).take(MAX_BODIES).map(|id| (*id).clone()).collect();
     (bodies, posts)
 }
@@ -307,6 +309,54 @@ fn chrono_like(wall: f64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
 }
 
+static THIRD_PARTY: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(^|\.)(google-analytics|googletagmanager|doubleclick|googlesyndication|segment|mixpanel|amplitude|sentry|hotjar|datadoghq|newrelic|nr-data|facebook|clarity|intercom|fullstory|heapanalytics|branch|appsflyer|adjust|app-measurement|crashlytics|bugsnag|launchdarkly|optimizely|cloudflareinsights|plausible|posthog|rudderstack|logrocket)\.[a-z.]+$",
+    )
+    .ok()
+});
+
+/// A path with the segments that hold values (numbers, uuids, hashes, long tokens, dates) as
+/// `{id}`, so two calls for different records are the same call.
+pub fn template_path(path: &str) -> String {
+    path.split('/')
+        .map(|seg| {
+            let value = !seg.is_empty()
+                && (seg.chars().all(|c| c.is_ascii_digit())
+                    || FORMATS.iter().any(|(k, r)| matches!(*k, "uuid" | "date") && r.is_match(seg))
+                    || (seg.len() >= 16 && seg.chars().all(|c| c.is_ascii_hexdigit()) && seg.chars().any(|c| c.is_ascii_digit()))
+                    || (seg.len() >= 20
+                        && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        && seg.chars().any(|c| c.is_ascii_digit())
+                        && seg.chars().any(|c| c.is_ascii_alphabetic())));
+            if value { "{id}" } else { seg }
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// The API calls in a HAR as `METHOD /path/{id}`: the host left out (a build is served elsewhere)
+/// and third-party services (analytics, crash reporting) left out.
+pub fn api_calls(har: &Value) -> std::collections::BTreeSet<String> {
+    har.pointer("/log/entries")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| {
+            let method = e.pointer("/request/method").and_then(Value::as_str)?;
+            let url = e.pointer("/request/url").and_then(Value::as_str)?;
+            let rest = url.split_once("://").map_or(url, |(_, r)| r);
+            let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+            let host = host.split(':').next().unwrap_or_default();
+            if THIRD_PARTY.as_ref().is_some_and(|r| r.is_match(host)) {
+                return None;
+            }
+            let path = path.split(['?', '#']).next().unwrap_or_default();
+            Some(format!("{} /{}", method.to_ascii_uppercase(), template_path(path)))
+        })
+        .collect()
+}
+
 /// A HAR 1.2 document of `entries`.
 pub fn document(entries: Vec<Value>) -> Value {
     json!({"log": {"version": "1.2", "creator": {"name": "Craft Anything (redacted capture)", "version": env!("CARGO_PKG_VERSION")}, "entries": entries}})
@@ -321,8 +371,22 @@ mod tests {
     }
 
     #[test]
+    fn calls_compare_by_method_and_path_template() {
+        let har = document(vec![
+            json!({"request": {"method": "GET", "url": "https://api.x.io/v1/items/42?x=%3Credacted%3E"}}),
+            json!({"request": {"method": "get", "url": "https://api.x.io/v1/items/7"}}),
+            json!({"request": {"method": "POST", "url": "http://127.0.0.1:8080/v1/orders/3f2a9c1e-0b1d-4c2e-9f3a-1234567890ab/pay"}}),
+            json!({"request": {"method": "POST", "url": "https://www.google-analytics.com/g/collect"}}),
+        ]);
+        let calls: Vec<String> = api_calls(&har).into_iter().collect();
+        assert_eq!(calls, vec!["GET /v1/items/{id}".to_string(), "POST /v1/orders/{id}/pay".to_string()]);
+        assert_eq!(template_path("users/me/settings"), "users/me/settings");
+    }
+
+    #[test]
     fn skeleton_keeps_kinds_not_values() {
-        let v = json!({"id": 7, "score": 1.5, "ok": true, "email": "a@b.co", "at": "2026-01-02T03:04:05Z", "tags": ["x", "y"], "n": null, "u": "https://x.io/a"});
+        let v =
+            json!({"id": 7, "score": 1.5, "ok": true, "email": "a@b.co", "at": "2026-01-02T03:04:05Z", "tags": ["x", "y"], "n": null, "u": "https://x.io/a"});
         assert_eq!(
             skeleton(&v),
             json!({"id": 0, "score": 0.5, "ok": false, "email": "<email>", "at": "<date-time>", "tags": ["<string>"], "n": null, "u": "<uri>"})
@@ -333,7 +397,9 @@ mod tests {
     fn addresses_and_headers_lose_their_values() {
         assert_eq!(redact_url("https://u:p@api.x.io/v1/items?token=abc&q=1#frag"), "https://api.x.io/v1/items?token=%3Credacted%3E&q=%3Credacted%3E");
         assert_eq!(redact_url("https://x.io"), "https://x.io");
-        let h = redact_headers(&json!({"Authorization": "Bearer secret", "Cookie": "sid=1", "Content-Type": "application/json", "Set-Cookie": "a=b", "X-Api-Key": "k"}));
+        let h = redact_headers(
+            &json!({"Authorization": "Bearer secret", "Cookie": "sid=1", "Content-Type": "application/json", "Set-Cookie": "a=b", "X-Api-Key": "k"}),
+        );
         assert_eq!(
             h,
             vec![
@@ -343,22 +409,43 @@ mod tests {
                 json!({"name": "X-Api-Key", "value": "<redacted>"}),
             ]
         );
-        assert_eq!(redact_body("email=a%40b.co&password=hunter2", "application/x-www-form-urlencoded").as_deref(), Some("email=%3Credacted%3E&password=%3Credacted%3E"));
+        assert_eq!(
+            redact_body("email=a%40b.co&password=hunter2", "application/x-www-form-urlencoded").as_deref(),
+            Some("email=%3Credacted%3E&password=%3Credacted%3E")
+        );
         assert_eq!(redact_body("<html>secret</html>", "text/html"), None);
     }
 
     #[test]
     fn only_api_requests_become_entries_and_nothing_secret_is_kept() {
         let events = vec![
-            ev("Network.requestWillBeSent", json!({"requestId": "1", "type": "Document", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/", "method": "GET", "headers": {}}})),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "1", "type": "Document", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/", "method": "GET", "headers": {}}}),
+            ),
             ev("Network.responseReceived", json!({"requestId": "1", "type": "Document", "response": {"status": 200, "mimeType": "text/html", "headers": {}}})),
-            ev("Network.requestWillBeSent", json!({"requestId": "2", "type": "Image", "request": {"url": "https://app.x.io/a.png", "method": "GET", "headers": {}}})),
-            ev("Network.requestWillBeSent", json!({"requestId": "3", "type": "Fetch", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/api/me?session=s3cr3t", "method": "GET", "headers": {"Authorization": "Bearer tok_SECRET"}}})),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "2", "type": "Image", "request": {"url": "https://app.x.io/a.png", "method": "GET", "headers": {}}}),
+            ),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "3", "type": "Fetch", "wallTime": 1.7e9, "request": {"url": "https://app.x.io/api/me?session=s3cr3t", "method": "GET", "headers": {"Authorization": "Bearer tok_SECRET"}}}),
+            ),
             ev("Network.requestWillBeSentExtraInfo", json!({"requestId": "3", "headers": {"Cookie": "sid=s3cr3t"}})),
-            ev("Network.responseReceived", json!({"requestId": "3", "type": "Fetch", "response": {"status": 200, "statusText": "OK", "mimeType": "application/json", "headers": {"Content-Type": "application/json", "Set-Cookie": "sid=s3cr3t"}}})),
+            ev(
+                "Network.responseReceived",
+                json!({"requestId": "3", "type": "Fetch", "response": {"status": 200, "statusText": "OK", "mimeType": "application/json", "headers": {"Content-Type": "application/json", "Set-Cookie": "sid=s3cr3t"}}}),
+            ),
             ev("Network.loadingFinished", json!({"requestId": "3"})),
-            ev("Network.requestWillBeSent", json!({"requestId": "4", "type": "XHR", "request": {"url": "https://app.x.io/api/login", "method": "POST", "hasPostData": true, "headers": {"Content-Type": "application/json"}}})),
-            ev("Network.responseReceived", json!({"requestId": "4", "type": "XHR", "response": {"status": 201, "mimeType": "application/json", "headers": {}}})),
+            ev(
+                "Network.requestWillBeSent",
+                json!({"requestId": "4", "type": "XHR", "request": {"url": "https://app.x.io/api/login", "method": "POST", "hasPostData": true, "headers": {"Content-Type": "application/json"}}}),
+            ),
+            ev(
+                "Network.responseReceived",
+                json!({"requestId": "4", "type": "XHR", "response": {"status": 201, "mimeType": "application/json", "headers": {}}}),
+            ),
             ev("Network.loadingFinished", json!({"requestId": "4"})),
         ];
         let (bodies, posts) = wanted(&events);
