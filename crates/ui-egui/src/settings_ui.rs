@@ -1301,6 +1301,16 @@ fn safety(app: &mut CraftApp, ui: &mut Ui) {
             }
         },
     );
+    row(
+        ui,
+        "Read what the original's users say",
+        "When RevIn is installed and you rebuild an app or a website, its public reviews are read first (the App Store, Google Play, review sites, forums), so the rebuild avoids the bugs and annoyances its users report.",
+        |ui| {
+            if widgets::toggle(ui, &mut app.settings.revin_reviews, "Read reviews").changed() {
+                app.settings_changed();
+            }
+        },
+    );
     if let Some(p) = app.view.project.clone() {
         ui.add_space(theme::space::SM);
         widgets::caption(ui, &format!("{} {}", tr("Allowed in"), p));

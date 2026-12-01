@@ -22,6 +22,9 @@ const SWIFT_TOOL: &str = "revin_recover_swift";
 const ANDROID_TOOL: &str = "revin_recover_android";
 const SIMULATOR_TOOL: &str = "revin_run_simulator";
 const API_TOOL: &str = "revin_reverse_api";
+const REVIEWS_TOOL: &str = "revin_app_reviews";
+/// Where RevIn's reading of the original's public reviews goes, under [`REVIN_DIR`].
+pub(super) const REVIEWS_DIR: &str = "reviews";
 /// How many of the site's code files that weren't loaded RevIn may fetch to read what they can call
 /// (public files from the site's own asset folder; about 0.5 MB each).
 const FETCH_CODE: u32 = 300;
@@ -257,6 +260,66 @@ fn has_network_har(dir: &Path, depth: u32) -> bool {
 }
 
 /// The brief's line on a website's API (RevIn's `API_REPORT.json` in `dir`), if RevIn read one.
+/// The themes of a `REVIEWS_REPORT.json`: (label, count, thin), strongest first.
+fn review_themes(v: &Value) -> Vec<(String, u64, bool)> {
+    v["themes"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter(|t| !t["only_older_versions"].as_bool().unwrap_or(false))
+                .map(|t| (t["label"].as_str().unwrap_or_default().to_string(), t["count"].as_u64().unwrap_or(0), t["thin"].as_bool().unwrap_or(true)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where the builder writes the reviews it reads in the browser, under [`REVIEWS_DIR`].
+pub(super) const COLLECTED_CSV: &str = "collected.csv";
+
+/// The brief's part on what the original's users say, when the study set it up (the reviews
+/// folder under the capture's RevIn folder exists): the builder reads public review pages in the
+/// browser into a CSV, RevIn ranks them, and the rebuild avoids the faults they report. `site`: a
+/// website or SaaS (review sites) rather than an app (its stores).
+pub(crate) fn reviews_brief(capture: &Path, site: bool) -> Option<String> {
+    let dir = capture.join(REVIN_DIR).join(REVIEWS_DIR);
+    if !dir.is_dir() {
+        return None;
+    }
+    let v: Option<Value> = std::fs::read(dir.join("REVIEWS_REPORT.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let n = v.as_ref().map_or(0, |v| v["summary"]["reviews"].as_u64().unwrap_or(0));
+    let app_id = v.as_ref().and_then(|v| v["app"]["id"].as_str().map(str::to_string));
+    let already = match &v {
+        Some(v) if n > 0 => {
+            let top: Vec<String> = review_themes(v).iter().filter(|t| !t.2).take(5).map(|(l, c, _)| format!("{l} ({c})")).collect();
+            format!(
+                " The study already read {n} from the App Store into capture/{REVIN_DIR}/{REVIEWS_DIR}/REVIEWS.md{}.",
+                if top.is_empty() { String::new() } else { format!(" (most reported: {})", top.join(", ")) }
+            )
+        }
+        _ => String::new(),
+    };
+    let pages = if site {
+        "the product's pages on review sites (G2, Capterra, Trustpilot), its app store pages if it has apps, and threads about it on Reddit and Hacker News"
+    } else {
+        "its App Store page, its Google Play page if it has one, and threads about it on Reddit and forums"
+    };
+    let input = app_id.map_or_else(String::new, |id| format!(", input {id}"));
+    Some(format!(
+        "- What the original's users say: before building, read its public reviews in the browser (web_site_open on each page, then \
+web_page_show; or your own web tools): {pages}.{already} Copy every review you read as one row of capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV} \
+with the header source,url,date,rating,text: the text exactly as written (no summary, no translation), the review's own link or its page's, \
+the date and stars as shown. Never write a row you didn't read, and leave reviewers' names out. Low ratings and recent ones first, about \
+100 in all, at a person's pace: no bulk downloading, nothing behind a sign-in. Then call revin_app_reviews with output \
+capture/{REVIN_DIR}/{REVIEWS_DIR}, csv capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV}{input}: its REVIEWS.md ranks what they \
+complain about and ask for, each with the reviewers' own words and links. Rebuild the same {thing}, without the faults they report: \
+where they name crashes, freezes, slowness, lost data or sign-in trouble on a screen or action you build, make yours handle it (no crash, \
+no lost input, a clear error) while keeping what the checks compare (the pages or screens, what each control opens, the API calls). \
+What they ask for that the original lacks is a list of ideas for the person, not part of the copy: add one only when the person asks \
+for improvements. Never put reviewers' words or names in the {thing}.",
+        thing = if site { "site" } else { "app" }
+    ))
+}
+
 pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
     let v: Value = serde_json::from_slice(&std::fs::read(dir.join("API_REPORT.json")).ok()?).ok()?;
     let s = &v["summary"];
@@ -278,7 +341,42 @@ shape the actions the pages didn't show, never as proof that a call happened.",
     ))
 }
 
+/// The notes' line on RevIn's reading of the reviews in `dir`; `error` when the call failed.
+fn reviews_line(dir: &Path, error: Option<String>) -> String {
+    let v: Option<Value> = std::fs::read(dir.join("REVIEWS_REPORT.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let n = v.as_ref().map_or(0, |v| v["summary"]["reviews"].as_u64().unwrap_or(0));
+    match v {
+        Some(v) if n > 0 => {
+            let themes: Vec<String> = review_themes(&v).iter().take(4).map(|(l, c, thin)| format!("{l} {c}{}", if *thin { " (thin)" } else { "" })).collect();
+            format!(
+                "- What its users say: {n} App Store review(s) read into capture/{REVIN_DIR}/{REVIEWS_DIR}/ (REVIEWS.md){}.\n",
+                if themes.is_empty() { String::new() } else { format!("; complaints: {}", themes.join(", ")) }
+            )
+        }
+        v => {
+            let why = v.as_ref().and_then(|v| v["error"].as_str().map(str::to_string)).or(error).unwrap_or_else(|| "none were found".into());
+            format!("- Its users' App Store reviews couldn't be read ({why}); the builder reads its review pages in the browser.\n")
+        }
+    }
+}
+
 impl Worker {
+    /// What the original's users say, when Settings reads reviews and RevIn is installed: sets up
+    /// capture/revin/reviews/ (the brief then has the builder read public review pages into it) and,
+    /// for an app (`app`: its bundle or program), reads its App Store reviews at once. Returns the
+    /// notes' line; a failure is said there, never fatal.
+    pub(super) fn revin_reviews(&mut self, ws: &mut Workspace, app: Option<&Path>) -> Result<String, ToolError> {
+        if self.engine.registry().get(REVIEWS_TOOL).is_none() || !self.engine.session().settings.revin_reviews {
+            return Ok(String::new());
+        }
+        let dir = ws.capture_dir().join(REVIN_DIR).join(REVIEWS_DIR);
+        std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
+        let Some(app) = app else { return Ok(String::new()) };
+        self.step(ws, Step::Study, Status::Inspecting, "RevIn is reading what the original's users say in its App Store reviews…")?;
+        let called = self.call(REVIEWS_TOOL, json!({"input": app.display().to_string(), "output": dir.display().to_string()}));
+        Ok(reviews_line(&dir, called.err().map(|e| e.message)))
+    }
+
     /// A website's (or SaaS's) API, from the requests its pages made while captured (the
     /// `network.har` files web_site_capture wrote): RevIn's reverse-api, when the module is
     /// installed. A failure is said in the feed, never fatal.
@@ -354,6 +452,11 @@ impl Worker {
                 Err(e) => notes.push_str(&format!("\n- Swift: RevIn couldn't recover it ({}).\n", e.message)),
             }
         }
+        // What the original's users say in its public reviews: the faults the rebuild should avoid.
+        if apple {
+            let input = if is_apple(path) { path } else { program };
+            notes.push_str(&self.revin_reviews(ws, Some(input))?);
+        }
         // The original running: its screens are the pictures the build is checked against.
         let runtime = self.engine.session().settings.runtime_study;
         if apple && runtime && simulator {
@@ -424,6 +527,38 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_brief_has_reviews_read_in_the_browser_and_keeps_requests_as_ideas() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(reviews_brief(d.path(), false).is_none(), "the study didn't set up reviews");
+        let dir = d.path().join(REVIN_DIR).join(REVIEWS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        // A website: nothing read yet, the builder reads review sites and gives RevIn the rows.
+        let site = reviews_brief(d.path(), true).unwrap();
+        assert!(site.contains("G2, Capterra, Trustpilot") && site.contains("capture/revin/reviews/collected.csv"), "{site}");
+        assert!(site.contains("source,url,date,rating,text") && site.contains("exactly as written") && site.contains("Never write a row you didn't read"), "{site}");
+        assert!(site.contains("revin_app_reviews") && !site.contains(", input "), "{site}");
+        assert!(site.contains("only when the person asks for improvements"), "{site}");
+        std::fs::write(dir.join("REVIEWS_REPORT.json"), r#"{"summary": {"reviews": 0}, "themes": []}"#).unwrap();
+        assert!(reviews_line(&dir, None).contains("couldn't be read"));
+        // An app whose App Store reviews the study already read.
+        std::fs::write(
+            dir.join("REVIEWS_REPORT.json"),
+            r#"{"app": {"id": "42"}, "summary": {"reviews": 120}, "requests": [{"quote": "please add export"}],
+               "themes": [{"label": "Bugs and crashes", "count": 14, "thin": false},
+                          {"label": "Ads and notifications", "count": 9, "thin": false, "only_older_versions": true},
+                          {"label": "Privacy", "count": 2, "thin": true}]}"#,
+        )
+        .unwrap();
+        let b = reviews_brief(d.path(), false).unwrap();
+        assert!(b.contains("Google Play") && b.contains("already read 120") && b.contains("Bugs and crashes (14)"), "{b}");
+        assert!(b.contains(", input 42"), "the rows join the App Store's: {b}");
+        assert!(!b.contains("Ads and notifications"), "a complaint only about older versions may be fixed: {b}");
+        assert!(!b.contains("Privacy ("), "a thin theme isn't a finding: {b}");
+        let line = reviews_line(&dir, None);
+        assert!(line.contains("120 App Store review(s)") && line.contains("Privacy 2 (thin)"), "{line}");
+    }
 
     #[test]
     fn apple_targets_and_nested_android_packages_are_found() {
