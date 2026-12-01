@@ -62,6 +62,10 @@
       "format": "double",
       "default": 5.0
     },
+    "audit_offered": {
+      "description": "The improvement audit was offered once this project's rebuild worked (asked only once; the\nperson can still ask for it in a message).",
+      "type": "boolean"
+    },
     "awaiting_check": {
       "description": "The builder finished its turn and the run's checks haven't reported on it yet, so a run\nthat picks this up only needs to check: nothing is left to build.",
       "type": "boolean"

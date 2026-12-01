@@ -177,6 +177,7 @@ impl CraftApp {
             max_rounds: build.max_rounds,
             good_enough: build.good_enough,
             clean_room: Some(!self.settings.deep_mode),
+            offer_audit: self.settings.offer_audit,
             ..RunOptions::default()
         }
     }

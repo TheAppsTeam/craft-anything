@@ -214,9 +214,6 @@ impl TargetKind for WebsiteKind {
         {
             out.push(line);
         }
-        if let Some(r) = crate::rebuild::revin::reviews_brief(&cx.ws.capture_dir(), true) {
-            out.push(r);
-        }
         // Craft Anything serves the built folder itself, so outside it there was nothing to run (#1590).
         if !cx.ws.manifest.own_project() {
             out.push(HOW_TO_RUN.into());

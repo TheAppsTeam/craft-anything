@@ -57,9 +57,6 @@ impl TargetKind for AppKind {
             if crate::rebuild::revin::studied(&cx.ws.capture_dir()) {
                 s.push(crate::rebuild::revin::ROUTING_BRIEF.to_string());
             }
-            if let Some(r) = crate::rebuild::revin::reviews_brief(&cx.ws.capture_dir(), false) {
-                s.push(r);
-            }
             if crate::rebuild::revin::seeded(&cx.ws.app_dir()) {
                 s.push(crate::rebuild::revin::RECOVERED_BRIEF.to_string());
             }

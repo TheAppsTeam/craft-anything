@@ -281,65 +281,59 @@ fn review_themes(v: &Value) -> Vec<(String, u64, bool)> {
 
 /// Where the builder writes the reviews it reads in the browser, under [`REVIEWS_DIR`].
 pub(super) const COLLECTED_CSV: &str = "collected.csv";
+/// The audit's report, in the project folder.
+pub(super) const AUDIT_FILE: &str = "AUDIT.md";
 
-/// The brief's part on what the original's users say, when the study set it up (the reviews
-/// folder under the capture's RevIn folder exists): the builder reads public review pages in the
-/// browser into a CSV, RevIn ranks them, and the rebuild avoids the faults they report. `site`: a
-/// website or SaaS (review sites) rather than an app (its stores).
-pub(crate) fn reviews_brief(capture: &Path, site: bool) -> Option<String> {
-    let dir = capture.join(REVIN_DIR).join(REVIEWS_DIR);
-    if !dir.is_dir() {
-        return None;
-    }
-    let v: Option<Value> = std::fs::read(dir.join("REVIEWS_REPORT.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+/// What the builder does in the improvement audit (a step of its own, after the rebuild works and
+/// the person said yes): read what the original's users and its competitors' users say, write
+/// AUDIT.md, ask which improvements to make. `capture`: the study's folder (RevIn's reports may be
+/// there); `site`: a website or SaaS rather than an app.
+pub(crate) fn audit_prompt(capture: &Path, site: bool) -> String {
+    let reviews = capture.join(REVIN_DIR).join(REVIEWS_DIR);
+    let v: Option<Value> = std::fs::read(reviews.join("REVIEWS_REPORT.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
     let n = v.as_ref().map_or(0, |v| v["summary"]["reviews"].as_u64().unwrap_or(0));
     let app_id = v.as_ref().and_then(|v| v["app"]["id"].as_str().map(str::to_string));
-    let already = match &v {
-        Some(v) if n > 0 => {
-            let top: Vec<String> = review_themes(v).iter().filter(|t| !t.2).take(5).map(|(l, c, _)| format!("{l} ({c})")).collect();
-            format!(
-                " The study already read {n} from the App Store into capture/{REVIN_DIR}/{REVIEWS_DIR}/REVIEWS.md{}.",
-                if top.is_empty() { String::new() } else { format!(" (most reported: {})", top.join(", ")) }
-            )
-        }
-        _ => String::new(),
-    };
+    let mut read = Vec::new();
+    if n > 0 {
+        read.push(format!("{n} App Store review(s) of the original, ranked, in capture/{REVIN_DIR}/{REVIEWS_DIR}/REVIEWS.md"));
+    }
+    if capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
+        read.push(format!("its competitors compared (ratings, complaints per 100 reviews, praise, features) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md"));
+    }
     let pages = if site {
         "the product's pages on review sites (G2, Capterra, Trustpilot), its app store pages if it has apps, and threads about it on Reddit and Hacker News"
     } else {
-        "its App Store page, its Google Play page if it has one, and threads about it on Reddit and forums"
+        "its Google Play page if it has one, its App Store page, and threads about it on Reddit and forums"
     };
     let input = app_id.map_or_else(String::new, |id| format!(", input {id}"));
-    Some(format!(
-        "- What the original's users say: before building, read its public reviews in the browser (web_site_open on each page, then \
-web_page_show; or your own web tools): {pages}.{already} Copy every review you read as one row of capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV} \
-with the header source,url,date,rating,text: the text exactly as written (no summary, no translation), the review's own link or its page's, \
-the date and stars as shown. Never write a row you didn't read, and leave reviewers' names out. Low ratings and recent ones first, about \
-100 in all, at a person's pace: no bulk downloading, nothing behind a sign-in. Then call revin_app_reviews with output \
-capture/{REVIN_DIR}/{REVIEWS_DIR}, csv capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV}{input}: its REVIEWS.md ranks what they \
-complain about and ask for, each with the reviewers' own words and links. Rebuild the same {thing}, without the faults they report: \
-where they name crashes, freezes, slowness, lost data or sign-in trouble on a screen or action you build, make yours handle it (no crash, \
-no lost input, a clear error) while keeping what the checks compare (the pages or screens, what each control opens, the API calls). \
-What they ask for that the original lacks is a list of ideas for the person, not part of the copy: add one only when the person asks \
-for improvements. Never put reviewers' words or names in the {thing}.{competitors}",
-        thing = if site { "site" } else { "app" },
-        competitors = competitors_brief(capture, site)
-    ))
-}
-
-/// The brief's sentence on competitors: RevIn's comparison for an app, or, for a website, the
-/// builder's own reading of review sites' "alternatives" pages. For the person, never part of the copy.
-fn competitors_brief(capture: &Path, site: bool) -> String {
-    let file = format!("capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md");
-    if capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
-        format!(" {file} compares it with the apps people pick instead (their ratings, complaints, praise and features): that is for the person, so tell them what stands out when you finish; the copy stays the original's.")
-    } else if site {
-        format!(
-            " Also find 3 to 5 products people pick instead (review sites' \"alternatives to\" pages) and write {file}: for each, its link, its rating and number of reviews as shown, what its users praise and complain about in their own words with links, and what it offers that the original doesn't, from its own pages. Only what you read; it is for the person, so tell them what stands out when you finish; the copy stays the original's."
-        )
-    } else {
-        String::new()
-    }
+    let thing = if site { "site" } else { "app" };
+    format!(
+        "Improvement audit. The rebuild works and the person asked for this: find out what would make it better than the original, from \
+what real users say. Don't change the {thing} in this step.\n\n\
+1. {already}Read more of the original's public reviews in the browser (web_site_open on each page, then web_page_show; or your own web \
+tools): {pages}. Copy every review you read as one row of capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV} with the header \
+source,url,date,rating,text: the text exactly as written, the review's own link or its page's, the date and stars as shown. Never write a \
+row you didn't read, and leave reviewers' names out. Low ratings and recent ones first, about 100 in all, at a person's pace: no bulk \
+downloading, nothing behind a sign-in. Then call revin_app_reviews with output capture/{REVIN_DIR}/{REVIEWS_DIR}, csv \
+capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV}{input}, and read the REVIEWS.md it writes.\n\
+2. {competitors}\n\
+3. Write {AUDIT_FILE} in the project folder, in plain words: what the original's users complain about most (each with how many \
+reviews and two or three quotes with links), what they ask for, where competitors do better or offer more (with links), and a ranked \
+list of improvements for this {thing}: for each, what to change, why (the evidence above), and its size (small, medium, large). Fixes \
+for what users hate come before new features. Only what you read; say how many reviews it rests on, and mark a point that rests on \
+fewer than three as thin. Never put reviewers' words or names in the {thing} itself.\n\
+4. Ask the person with core_person_ask which improvements to make (the list's items as choices, and a typed answer allowed). Make only \
+the ones they pick, keeping what already works and what the checks compare; if they pick none, stop.",
+        already = if read.is_empty() { String::new() } else { format!("Already read for you: {}. ", read.join("; ")) },
+        competitors = if site || !capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
+            format!(
+                "Find 3 to 5 {} people pick instead (review sites' and stores' \"alternatives to\" pages, searches like \"<name> alternatives\") and, for each, read its rating and number of reviews as shown, what its users praise and complain about in their own words, and what it offers that the original doesn't, from its own pages; keep the links.",
+                if site { "products" } else { "apps" }
+            )
+        } else {
+            "The competitors are compared above; open the store pages of the two or three that matter most if you need more than COMPETITORS.md says.".to_string()
+        }
+    )
 }
 
 pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
@@ -381,7 +375,7 @@ fn competitors_line(dir: &Path, error: Option<String>) -> String {
         .map(|a| a.iter().filter_map(|w| w["label"].as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     format!(
-        "- Compared with {} competitor(s) ({}) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md{}: for the person, the copy stays the original's.\n",
+        "- Compared with {} competitor(s) ({}) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md{}.\n",
         names.len(),
         names.join(", "),
         if worse.is_empty() { String::new() } else { format!("; its users complain more than theirs about {}", worse.join(", ")) }
@@ -408,22 +402,18 @@ fn reviews_line(dir: &Path, error: Option<String>) -> String {
 }
 
 impl Worker {
-    /// What the original's users say, when Settings reads reviews and RevIn is installed: sets up
-    /// capture/revin/reviews/ (the brief then has the builder read public review pages into it) and,
-    /// for an app (`app`: its bundle or program), reads its App Store reviews at once. Returns the
-    /// notes' line; a failure is said there, never fatal.
-    pub(super) fn revin_reviews(&mut self, ws: &mut Workspace, app: Option<&Path>) -> Result<String, ToolError> {
-        if self.engine.registry().get(REVIEWS_TOOL).is_none() || !self.engine.session().settings.revin_reviews {
-            return Ok(String::new());
-        }
+    /// The improvement audit's research RevIn does at once, for an app with an App Store page: its
+    /// reviews and its competitors, into the capture's RevIn folder (the builder reads more in the
+    /// browser). Returns the feed's lines; a failure is said there, never fatal.
+    pub(super) fn audit_research(&mut self, ws: &mut Workspace, app: Option<&Path>) -> Result<String, ToolError> {
         let dir = ws.capture_dir().join(REVIN_DIR).join(REVIEWS_DIR);
         std::fs::create_dir_all(&dir).map_err(|e| ToolError::io(dir.display(), e))?;
-        let Some(app) = app else { return Ok(String::new()) };
-        self.step(ws, Step::Study, Status::Inspecting, "RevIn is reading what the original's users say in its App Store reviews…")?;
+        let Some(app) = app.filter(|_| self.engine.registry().get(REVIEWS_TOOL).is_some()) else { return Ok(String::new()) };
+        self.step(ws, Step::Check, Status::Checking, "RevIn is reading what the original's users say in its App Store reviews…")?;
         let called = self.call(REVIEWS_TOOL, json!({"input": app.display().to_string(), "output": dir.display().to_string()}));
         let mut line = reviews_line(&dir, called.err().map(|e| e.message));
         if self.engine.registry().get(COMPETITORS_TOOL).is_some() {
-            self.step(ws, Step::Study, Status::Inspecting, "RevIn is comparing the original with the apps people pick instead…")?;
+            self.step(ws, Step::Check, Status::Checking, "RevIn is comparing the original with the apps people pick instead…")?;
             let dir = ws.capture_dir().join(REVIN_DIR).join(COMPETITORS_DIR);
             let called = self.call(COMPETITORS_TOOL, json!({"input": app.display().to_string(), "output": dir.display().to_string()}));
             line.push_str(&competitors_line(&dir, called.err().map(|e| e.message)));
@@ -506,11 +496,6 @@ impl Worker {
                 Err(e) => notes.push_str(&format!("\n- Swift: RevIn couldn't recover it ({}).\n", e.message)),
             }
         }
-        // What the original's users say in its public reviews: the faults the rebuild should avoid.
-        if apple {
-            let input = if is_apple(path) { path } else { program };
-            notes.push_str(&self.revin_reviews(ws, Some(input))?);
-        }
         // The original running: its screens are the pictures the build is checked against.
         let runtime = self.engine.session().settings.runtime_study;
         if apple && runtime && simulator {
@@ -583,37 +568,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_brief_has_reviews_read_in_the_browser_and_keeps_requests_as_ideas() {
+    fn the_audit_reads_reviews_and_competitors_then_asks_before_changing_anything() {
         let d = tempfile::tempdir().unwrap();
-        assert!(reviews_brief(d.path(), false).is_none(), "the study didn't set up reviews");
-        let dir = d.path().join(REVIN_DIR).join(REVIEWS_DIR);
-        std::fs::create_dir_all(&dir).unwrap();
-        // A website: nothing read yet, the builder reads review sites and gives RevIn the rows.
-        let site = reviews_brief(d.path(), true).unwrap();
+        // A website: the builder reads review sites and finds the alternatives itself.
+        let site = audit_prompt(d.path(), true);
         assert!(site.contains("G2, Capterra, Trustpilot") && site.contains("capture/revin/reviews/collected.csv"), "{site}");
         assert!(site.contains("source,url,date,rating,text") && site.contains("exactly as written") && site.contains("Never write a row you didn't read"), "{site}");
         assert!(site.contains("revin_app_reviews") && !site.contains(", input "), "{site}");
-        assert!(site.contains("only when the person asks for improvements"), "{site}");
+        assert!(site.contains("alternatives to") && site.contains("products people pick instead"), "{site}");
+        assert!(site.contains("Write AUDIT.md") && site.contains("core_person_ask") && site.contains("Make only the ones they pick"), "{site}");
+        assert!(site.contains("Don't change the site in this step"), "{site}");
+        // An app whose reviews and competitors RevIn already read.
+        let dir = d.path().join(REVIN_DIR).join(REVIEWS_DIR);
+        std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("REVIEWS_REPORT.json"), r#"{"summary": {"reviews": 0}, "themes": []}"#).unwrap();
         assert!(reviews_line(&dir, None).contains("couldn't be read"));
-        // An app whose App Store reviews the study already read.
         std::fs::write(
             dir.join("REVIEWS_REPORT.json"),
-            r#"{"app": {"id": "42"}, "summary": {"reviews": 120}, "requests": [{"quote": "please add export"}],
+            r#"{"app": {"id": "42"}, "summary": {"reviews": 120},
                "themes": [{"label": "Bugs and crashes", "count": 14, "thin": false},
                           {"label": "Ads and notifications", "count": 9, "thin": false, "only_older_versions": true},
                           {"label": "Privacy", "count": 2, "thin": true}]}"#,
         )
         .unwrap();
-        let b = reviews_brief(d.path(), false).unwrap();
-        assert!(b.contains("Google Play") && b.contains("already read 120") && b.contains("Bugs and crashes (14)"), "{b}");
-        assert!(b.contains(", input 42"), "the rows join the App Store's: {b}");
-        assert!(!b.contains("Ads and notifications"), "a complaint only about older versions may be fixed: {b}");
-        assert!(!b.contains("Privacy ("), "a thin theme isn't a finding: {b}");
-        let line = reviews_line(&dir, None);
-        assert!(line.contains("120 App Store review(s)") && line.contains("Privacy 2 (thin)"), "{line}");
-        assert!(!b.contains("COMPETITORS.md"), "an app without RevIn's comparison: {b}");
-        assert!(site.contains("alternatives to") && site.contains("capture/revin/competitors/COMPETITORS.md"), "{site}");
         let comp = d.path().join(REVIN_DIR).join(COMPETITORS_DIR);
         assert!(competitors_line(&comp, Some("offline".into())).contains("couldn't be compared (offline)"));
         std::fs::create_dir_all(&comp).unwrap();
@@ -623,10 +600,14 @@ mod tests {
             r#"{"competitors": [{"name": "Sprout"}, {"name": "Fern"}], "comparison": {"worse": [{"label": "Price"}]}}"#,
         )
         .unwrap();
+        let app = audit_prompt(d.path(), false);
+        assert!(app.contains("Already read for you: 120 App Store review(s)") && app.contains("COMPETITORS.md"), "{app}");
+        assert!(app.contains(", input 42") && app.contains("Google Play"), "{app}");
+        assert!(app.contains("The competitors are compared above"), "{app}");
+        let line = reviews_line(&dir, None);
+        assert!(line.contains("120 App Store review(s)") && line.contains("Privacy 2 (thin)") && !line.contains("Ads and notifications"), "{line}");
         let line = competitors_line(&comp, None);
-        assert!(line.contains("2 competitor(s) (Sprout, Fern)") && line.contains("about Price") && line.contains("stays the original's"), "{line}");
-        let b = reviews_brief(d.path(), false).unwrap();
-        assert!(b.contains("compares it with the apps people pick instead") && b.contains("the copy stays the original's"), "{b}");
+        assert!(line.contains("2 competitor(s) (Sprout, Fern)") && line.contains("about Price"), "{line}");
     }
 
     #[test]

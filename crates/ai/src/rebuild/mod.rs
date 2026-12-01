@@ -73,6 +73,11 @@ pub use stand_in::StandIns;
 
 pub use craft_anything_engine::workspace::Step;
 
+/// The improvement audit's answers, and how long its question waits before the run ends without it.
+const AUDIT_YES: &str = "Run the audit";
+const AUDIT_NO: &str = "Not now";
+const AUDIT_WAIT: Duration = Duration::from_secs(30 * 60);
+
 /// What the UI shows, in order.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunEvent {
@@ -153,6 +158,9 @@ pub struct RunOptions {
     /// A free session is read first; this is the fallback while it is held; the saved settings
     /// are the last fallback.
     pub clean_room: Option<bool>,
+    /// Someone is there to answer: once the rebuild works, ask whether to run the improvement audit
+    /// (Settings may still turn it off). Off for headless runs, which have no one to ask.
+    pub offer_audit: bool,
 }
 
 impl Default for RunOptions {
@@ -170,6 +178,7 @@ impl Default for RunOptions {
             adapters: Default::default(),
             wake: Wake::default(),
             clean_room: None,
+            offer_audit: false,
         }
     }
 }
@@ -1121,9 +1130,71 @@ impl Worker {
             1 => summary.push_str(" 1 question about the original is still open."),
             n => summary.push_str(&format!(" {n} questions about the original are still open.")),
         }
+        // A separate step, asked once: what users of the original and of its competitors say, and what
+        // would make this rebuild better. The rebuild stays a copy unless the person picks improvements.
+        if opts.offer_audit
+            && let Some(line) = self.offer_audit(ws, agent.as_mut(), kind, deep)?
+        {
+            summary.push(' ');
+            summary.push_str(&line);
+        }
         ws.set_status(Status::Ready, summary.clone())?;
         self.emit(RunEvent::Step { step: Step::Done, text: summary.clone() });
         Ok(summary)
+    }
+
+    /// Ask once, after a rebuild of an app or website works, whether to run the improvement audit; on
+    /// yes, RevIn's research (for an app), then a builder turn that reads reviews and competitors, writes
+    /// AUDIT.md and asks which improvements to make, then the checks again. The summary's added line.
+    fn offer_audit(&mut self, ws: &mut Workspace, agent: &mut dyn Conversation, kind: &dyn kinds::TargetKind, deep: bool) -> Result<Option<String>, ToolError> {
+        let site = matches!(ws.manifest.target, TargetRef::Website { .. });
+        let app = match &ws.manifest.target {
+            TargetRef::Local { path } => Some(path.clone()),
+            _ => None,
+        };
+        if !self.engine.session().settings.offer_audit || ws.manifest.audit_offered || (!site && app.is_none()) {
+            return Ok(None);
+        }
+        ws.manifest.audit_offered = true;
+        ws.save()?;
+        let id = self.inbox.post(
+            craft_anything_engine::inbox::RequestKind::Question,
+            "Run an improvement audit?",
+            "The rebuild works. Craft Anything can read what the original's users say in public reviews, compare it with what people pick instead, \
+             and list what would make yours better, with the reviewers' own words and links. Nothing in the rebuild changes unless you then pick improvements.",
+            vec![AUDIT_YES.into(), AUDIT_NO.into()],
+            false,
+            None,
+        )?;
+        self.relay_inbox();
+        let stop = self.stop.clone();
+        let answer = self.inbox.wait(&id, AUDIT_WAIT, &|| stop.is_cancelled());
+        match answer.and_then(|a| a.choice) {
+            Some(c) if c == AUDIT_YES => {}
+            Some(_) => return Ok(None),
+            None => return Ok(Some("An improvement audit can still be asked for in a message.".into())),
+        }
+        let apple = app.as_deref().filter(|p| revin::is_apple(p));
+        let research = self.audit_research(ws, apple)?;
+        if !research.is_empty() {
+            self.emit(RunEvent::Step { step: Step::Check, text: research.trim().to_string() });
+        }
+        self.step(ws, Step::Build, Status::Building, "Reading what users say about the original and its competitors…")?;
+        let prompt = revin::audit_prompt(&ws.capture_dir(), site);
+        self.turn(ws, agent, &prompt, deep, None)?;
+        let round = ws.manifest.checks.last().map_or(1, |c| c.round + 1);
+        self.step(ws, Step::Check, Status::Checking, "Checking the build again…")?;
+        let checks = self.checks_with_a_retry(ws, kind, round)?;
+        ws.manifest.checks.extend(checks.iter().cloned());
+        ws.save()?;
+        for c in &checks {
+            self.emit(RunEvent::Checked(c.clone()));
+        }
+        Ok(Some(if ws.root.join(revin::AUDIT_FILE).is_file() {
+            format!("The audit is in {}.", revin::AUDIT_FILE)
+        } else {
+            "The audit wrote no report.".to_string()
+        }))
     }
 
     /// Read progress after the turn has ended. A consumed request resets the allowance on

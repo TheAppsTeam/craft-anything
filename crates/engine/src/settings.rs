@@ -122,10 +122,11 @@ pub struct Settings {
     /// bodies as Swift from Ghidra's pseudocode during a study, through Claude Code. Off by
     /// default: it spends the person's Claude plan, and takes a while.
     pub revin_logic: bool,
-    /// When a module plugin reads app reviews (RevIn), a study also reads what the original's users
-    /// say in public reviews (an app's App Store reviews at once; the builder then reads more pages
-    /// in the browser), so the rebuild avoids the faults they report. On by default.
-    pub revin_reviews: bool,
+    /// After a rebuild works, ask whether to run an improvement audit: what the original's users and
+    /// its competitors' users say in public reviews, compared, with a ranked list of what would make
+    /// the rebuild better. The rebuild itself stays a copy of the original; nothing changes unless
+    /// the person picks improvements. On by default.
+    pub offer_audit: bool,
     /// Recently opened projects and targets.
     pub recent: Vec<PathBuf>,
     /// Where new projects are created; `None` = `Documents/Craft Anything`.
@@ -224,7 +225,7 @@ impl Default for Settings {
             questions: None,
             runtime_study: false,
             revin_logic: false,
-            revin_reviews: true,
+            offer_audit: true,
             recent: Vec::new(),
             projects_dir: None,
             project_folders: Vec::new(),

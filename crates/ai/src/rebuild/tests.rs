@@ -2701,6 +2701,47 @@ mod picking_up_a_build {
 
     /// R2.9: a capture a Deep study left must not be handed to a Clean room run, even when the
     /// conversation the project keeps is in Clean room. The run studies again and replaces it.
+    /// After a rebuild works, a run someone watches asks once whether to run the improvement audit;
+    /// "Not now" changes nothing, and the next run doesn't ask again.
+    #[test]
+    fn the_improvement_audit_is_offered_once_after_a_working_rebuild() {
+        let b = bench();
+        let target = b.projects.join("target.bin");
+        std::fs::write(&target, b"\x7fELF not really").unwrap();
+        let mut ws = Workspace::create(&b.projects, "audit", "Recreate this app", TargetRef::Local { path: target }).unwrap();
+        ws.manifest.stack = "Anything".into();
+        ws.save().unwrap();
+        let run_once = |ws: &Workspace| {
+            let mut opts = RunOptions { offer_audit: true, ..RunOptions::default() };
+            opts.kinds.register(Arc::new(FlakyKind));
+            opts.backend = Some("Stand-in".into());
+            let run = RebuildRun::start(&b.hub, Workspace::open(&ws.root).unwrap(), opts).unwrap();
+            let began = Instant::now();
+            let (mut asked, mut done) = (0, None);
+            while done.is_none() {
+                assert!(began.elapsed() < Duration::from_secs(60), "the run never finished");
+                match run.rx.recv_timeout(Duration::from_secs(60)) {
+                    Ok(RunEvent::Ask(r)) if r.title == "Run an improvement audit?" => {
+                        asked += 1;
+                        assert_eq!(r.choices, vec![AUDIT_YES.to_string(), AUDIT_NO.to_string()]);
+                        run.answer(&r.id, &craft_anything_engine::inbox::Answer { choice: Some(AUDIT_NO.into()), ..Default::default() }).unwrap();
+                    }
+                    Ok(RunEvent::Finished { ok, message, .. }) => done = Some((ok, message)),
+                    Ok(_) => {}
+                    Err(e) => panic!("the run went away: {e}"),
+                }
+            }
+            (asked, done.unwrap())
+        };
+        let (asked, (ok, message)) = run_once(&ws);
+        assert!(ok, "{message}");
+        assert_eq!(asked, 1, "asked once the rebuild worked");
+        assert!(!ws.root.join(super::revin::AUDIT_FILE).exists(), "Not now changes nothing");
+        assert!(Workspace::open(&ws.root).unwrap().manifest.audit_offered);
+        let (asked, _) = run_once(&ws);
+        assert_eq!(asked, 0, "not asked again");
+    }
+
     #[test]
     fn a_capture_from_the_other_mode_is_studied_again() {
         let b = bench();

@@ -1303,10 +1303,10 @@ fn safety(app: &mut CraftApp, ui: &mut Ui) {
     );
     row(
         ui,
-        "Read what the original's users say",
-        "When RevIn is installed and you rebuild an app or a website, its public reviews are read first (the App Store, Google Play, review sites, forums), so the rebuild avoids the bugs and annoyances its users report.",
+        "Offer an improvement audit",
+        "When a rebuild of an app or a website works, Craft Anything asks whether to read what the original's users and its competitors' users say in public reviews and list what would make yours better. Nothing changes unless you pick improvements.",
         |ui| {
-            if widgets::toggle(ui, &mut app.settings.revin_reviews, "Read reviews").changed() {
+            if widgets::toggle(ui, &mut app.settings.offer_audit, "Offer audit").changed() {
                 app.settings_changed();
             }
         },
