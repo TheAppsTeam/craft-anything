@@ -23,6 +23,9 @@ const ANDROID_TOOL: &str = "revin_recover_android";
 const SIMULATOR_TOOL: &str = "revin_run_simulator";
 const API_TOOL: &str = "revin_reverse_api";
 const REVIEWS_TOOL: &str = "revin_app_reviews";
+const COMPETITORS_TOOL: &str = "revin_app_competitors";
+/// Where RevIn's comparison with the apps people pick instead goes, under [`REVIN_DIR`].
+pub(super) const COMPETITORS_DIR: &str = "competitors";
 /// Where RevIn's reading of the original's public reviews goes, under [`REVIN_DIR`].
 pub(super) const REVIEWS_DIR: &str = "reviews";
 /// How many of the site's code files that weren't loaded RevIn may fetch to read what they can call
@@ -315,9 +318,25 @@ complain about and ask for, each with the reviewers' own words and links. Rebuil
 where they name crashes, freezes, slowness, lost data or sign-in trouble on a screen or action you build, make yours handle it (no crash, \
 no lost input, a clear error) while keeping what the checks compare (the pages or screens, what each control opens, the API calls). \
 What they ask for that the original lacks is a list of ideas for the person, not part of the copy: add one only when the person asks \
-for improvements. Never put reviewers' words or names in the {thing}.",
-        thing = if site { "site" } else { "app" }
+for improvements. Never put reviewers' words or names in the {thing}.{competitors}",
+        thing = if site { "site" } else { "app" },
+        competitors = competitors_brief(capture, site)
     ))
+}
+
+/// The brief's sentence on competitors: RevIn's comparison for an app, or, for a website, the
+/// builder's own reading of review sites' "alternatives" pages. For the person, never part of the copy.
+fn competitors_brief(capture: &Path, site: bool) -> String {
+    let file = format!("capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md");
+    if capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
+        format!(" {file} compares it with the apps people pick instead (their ratings, complaints, praise and features): that is for the person, so tell them what stands out when you finish; the copy stays the original's.")
+    } else if site {
+        format!(
+            " Also find 3 to 5 products people pick instead (review sites' \"alternatives to\" pages) and write {file}: for each, its link, its rating and number of reviews as shown, what its users praise and complain about in their own words with links, and what it offers that the original doesn't, from its own pages. Only what you read; it is for the person, so tell them what stands out when you finish; the copy stays the original's."
+        )
+    } else {
+        String::new()
+    }
 }
 
 pub(crate) fn site_api_brief(dir: &Path) -> Option<String> {
@@ -339,6 +358,31 @@ shape the actions the pages didn't show, never as proof that a call happened.",
         if auth.is_empty() { String::new() } else { format!(", auth: {auth}") },
         if dir.join("api_client.py").exists() { "; api_client.py is a client of exactly those calls" } else { "" }
     ))
+}
+
+/// The notes' line on RevIn's comparison with competitors in `dir`; `error` when the call failed.
+fn competitors_line(dir: &Path, error: Option<String>) -> String {
+    let v: Option<Value> = std::fs::read(dir.join("COMPETITORS_REPORT.json")).ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let names: Vec<String> = v
+        .as_ref()
+        .and_then(|v| v["competitors"].as_array())
+        .map(|a| a.iter().filter_map(|c| c["name"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    if names.is_empty() {
+        let why = v.as_ref().and_then(|v| v["error"].as_str().map(str::to_string)).or(error).unwrap_or_else(|| "none were found".into());
+        return format!("- Its competitors couldn't be compared ({why}).\n");
+    }
+    let worse: Vec<String> = v
+        .as_ref()
+        .and_then(|v| v["comparison"]["worse"].as_array())
+        .map(|a| a.iter().filter_map(|w| w["label"].as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    format!(
+        "- Compared with {} competitor(s) ({}) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md{}: for the person, the copy stays the original's.\n",
+        names.len(),
+        names.join(", "),
+        if worse.is_empty() { String::new() } else { format!("; its users complain more than theirs about {}", worse.join(", ")) }
+    )
 }
 
 /// The notes' line on RevIn's reading of the reviews in `dir`; `error` when the call failed.
@@ -374,7 +418,14 @@ impl Worker {
         let Some(app) = app else { return Ok(String::new()) };
         self.step(ws, Step::Study, Status::Inspecting, "RevIn is reading what the original's users say in its App Store reviews…")?;
         let called = self.call(REVIEWS_TOOL, json!({"input": app.display().to_string(), "output": dir.display().to_string()}));
-        Ok(reviews_line(&dir, called.err().map(|e| e.message)))
+        let mut line = reviews_line(&dir, called.err().map(|e| e.message));
+        if self.engine.registry().get(COMPETITORS_TOOL).is_some() {
+            self.step(ws, Step::Study, Status::Inspecting, "RevIn is comparing the original with the apps people pick instead…")?;
+            let dir = ws.capture_dir().join(REVIN_DIR).join(COMPETITORS_DIR);
+            let called = self.call(COMPETITORS_TOOL, json!({"input": app.display().to_string(), "output": dir.display().to_string()}));
+            line.push_str(&competitors_line(&dir, called.err().map(|e| e.message)));
+        }
+        Ok(line)
     }
 
     /// A website's (or SaaS's) API, from the requests its pages made while captured (the
@@ -558,6 +609,21 @@ mod tests {
         assert!(!b.contains("Privacy ("), "a thin theme isn't a finding: {b}");
         let line = reviews_line(&dir, None);
         assert!(line.contains("120 App Store review(s)") && line.contains("Privacy 2 (thin)"), "{line}");
+        assert!(!b.contains("COMPETITORS.md"), "an app without RevIn's comparison: {b}");
+        assert!(site.contains("alternatives to") && site.contains("capture/revin/competitors/COMPETITORS.md"), "{site}");
+        let comp = d.path().join(REVIN_DIR).join(COMPETITORS_DIR);
+        assert!(competitors_line(&comp, Some("offline".into())).contains("couldn't be compared (offline)"));
+        std::fs::create_dir_all(&comp).unwrap();
+        std::fs::write(comp.join("COMPETITORS.md"), "# x").unwrap();
+        std::fs::write(
+            comp.join("COMPETITORS_REPORT.json"),
+            r#"{"competitors": [{"name": "Sprout"}, {"name": "Fern"}], "comparison": {"worse": [{"label": "Price"}]}}"#,
+        )
+        .unwrap();
+        let line = competitors_line(&comp, None);
+        assert!(line.contains("2 competitor(s) (Sprout, Fern)") && line.contains("about Price") && line.contains("stays the original's"), "{line}");
+        let b = reviews_brief(d.path(), false).unwrap();
+        assert!(b.contains("compares it with the apps people pick instead") && b.contains("the copy stays the original's"), "{b}");
     }
 
     #[test]
