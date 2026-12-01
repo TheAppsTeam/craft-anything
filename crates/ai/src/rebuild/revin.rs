@@ -70,6 +70,9 @@ When capture/revin/dynamic/ has screen_NN.png, those are the original's own scre
 and keep the app an iOS app (the person asked to recreate an iOS app); the screenshot check compares your build's picture with them.\n  \
 Strings: use both, capture/revin/swift/RECOVERED_STRINGS.json and native_strings_browse; each finds text the other misses. \
 RECOVERED_STRINGS.json → strings says which functions use each text (name, address, type): put the text in that type's code.\n  \
+When capture/revin/swift/Interface/ exists, the original's storyboards and nibs were read back (INTERFACE.md to read, INTERFACE.json \
+for the details): each screen's controller class, title and segues, its views with frames, texts, fonts and images, its outlets and \
+the actions its controls send. Build those screens with the same controllers, outlet names, action selectors, segue identifiers and layout.\n  \
 RevIn's RECOVERY_REPORT.json → functions lists every function of the original by module and type with its address: \
 read one's code with native_function_pseudocode at that address before writing it.\n  \
 In capture/revin/dynamic/probe, tap_NN_MM.json says what pressing each control of the original does \
@@ -725,6 +728,7 @@ mod tests {
         let line = dynamic_line(d.path());
         assert!(line.contains("2 endpoint(s) of its own, 1 with a response schema (api/API_REPORT.json"), "{line}");
         assert!(ROUTING_BRIEF.contains("capture/revin/dynamic/api/"));
+        assert!(ROUTING_BRIEF.contains("capture/revin/swift/Interface/"));
     }
 
     #[test]
