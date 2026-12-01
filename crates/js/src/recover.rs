@@ -132,6 +132,10 @@ fn rewrite_and_print(src: &str, st: SourceType, level: RewriteLevel) -> Result<(
     }
     let mut edits_applied = 0usize;
     if level == RewriteLevel::Standard {
+        // Short local names first (a pass of its own, re-parsed), then the expression rewrites on that text.
+        if let Some((named, n)) = crate::names::name_bindings(src, st) {
+            return rewrite_and_print_named(&named, st, n);
+        }
         let mut v = RewriteVisitor { src, edits: Vec::new(), voids: Vec::new(), binds_undefined: false, has_with: false };
         v.visit_program(&ret.program);
         let mut edits = v.edits;
@@ -152,6 +156,33 @@ fn rewrite_and_print(src: &str, st: SourceType, level: RewriteLevel) -> Result<(
         edits_applied = 0;
     }
     Ok((oxc_codegen::Codegen::new().build(&ret.program).code, edits_applied))
+}
+
+/// The expression rewrites and printing on a text whose names were already given `named` renames.
+fn rewrite_and_print_named(src: &str, st: SourceType, named: usize) -> Result<(String, usize), String> {
+    let alloc = Allocator::default();
+    let ret = Parser::new(&alloc, src, st).with_options(parse_options()).parse();
+    if ret.fatal_error {
+        return Err(ret.diagnostics.errors().next().map_or_else(|| "syntax error".to_string(), |e| e.to_string()));
+    }
+    let mut v = RewriteVisitor { src, edits: Vec::new(), voids: Vec::new(), binds_undefined: false, has_with: false };
+    v.visit_program(&ret.program);
+    let mut edits = v.edits;
+    if !v.binds_undefined && !v.has_with {
+        edits.extend(v.voids);
+    }
+    let n = edits.len();
+    if n > 0
+        && let Some(edited) = apply_edits(src, edits)
+        && parse_ok(&edited, st)
+    {
+        let alloc2 = Allocator::default();
+        let ret2 = Parser::new(&alloc2, &edited, st).with_options(parse_options()).parse();
+        if !ret2.fatal_error {
+            return Ok((oxc_codegen::Codegen::new().build(&ret2.program).code, n + named));
+        }
+    }
+    Ok((oxc_codegen::Codegen::new().build(&ret.program).code, named))
 }
 
 /// Pretty-print a source (with rewrites at `level`). Returns the text and how many rewrites applied.

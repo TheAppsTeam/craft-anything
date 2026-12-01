@@ -58,7 +58,7 @@ pub fn specs() -> Vec<ToolSpec> {
         ToolSpec {
             id: "js_sources_restore",
             title: "Recover readable sources",
-            summary: "Turn minified bundles back into readable files in a new folder: split webpack/esbuild/browserify module tables into one file per module, pretty-print everything, apply safe unminify rewrites (!0→true, void 0→undefined, statement sequences, webpack module parameter names via scope analysis) and write original files embedded in source maps. manifest.json records every input digest, module byte range and output file, and says when its path or entry budget left originals out.",
+            summary: "Turn minified bundles back into readable files in a new folder: split webpack/esbuild/browserify module tables into one file per module, pretty-print everything, apply safe unminify rewrites (!0→true, void 0→undefined, statement sequences, webpack module parameter names via scope analysis, and readable names for short local variables from how each is used: fetch(...)→response, .json()→data, catch→error, listener parameters→event, items.map(x)→item) and write original files embedded in source maps. manifest.json records every input digest, module byte range and output file, and says when its path or entry budget left originals out.",
             beginner: "Make squashed JavaScript readable again and split a bundle back into its original pieces.",
             toolset: Toolset::Javascript,
             effects: Effects::MUTATES_SESSION.union(Effects::WRITES_FILESYSTEM),

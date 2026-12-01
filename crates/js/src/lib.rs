@@ -15,6 +15,7 @@ mod fingerprint;
 pub mod html;
 pub mod lex;
 pub mod model;
+pub mod names;
 pub mod recover;
 pub mod util;
 pub mod vendor;
