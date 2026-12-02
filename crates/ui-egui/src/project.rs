@@ -770,6 +770,8 @@ pub struct Facts {
     pub assets: (usize, f64),
     /// The builder's open questions, most important first.
     pub open_questions: Vec<String>,
+    /// Kept versions of the source, newest first: (name, what it shows).
+    pub versions: Vec<(String, String)>,
 }
 
 impl Facts {
@@ -784,8 +786,26 @@ impl Facts {
             // Summed from +0.0: an empty f64 `sum()` is -0.0, shown as "$-0.00".
             assets: (a.len(), a.iter().fold(0.0, |s, x| s + x.cost_usd)),
             open_questions: craft_anything_ai::rebuild::self_check::open_questions(ws).into_iter().map(|u| u.question).collect(),
+            versions: craft_anything_ai::rebuild::versions::list(ws).iter().filter_map(version_label).collect(),
         }
     }
+}
+
+/// A kept version as the menu shows it: "Round 3: 4 of 5 checks passed".
+fn version_label(v: &serde_json::Value) -> Option<(String, String)> {
+    let name = v["version"].as_str()?.to_string();
+    let label = match v["round"].as_u64() {
+        Some(round) => trf(
+            "Round {round}: {passed} of {checks} checks passed",
+            &[
+                ("round", &round.to_string()),
+                ("passed", &v["checks_passed"].as_u64().unwrap_or(0).to_string()),
+                ("checks", &v["checks"].as_u64().unwrap_or(0).to_string()),
+            ],
+        ),
+        None => trf("Before going back to {version}", &[("version", v["restored_from"].as_str().unwrap_or("a version"))]),
+    };
+    Some((name, label))
 }
 
 /// Reading [`Facts`]: whether it's wanted again, the read under way, and when the last began.
@@ -1013,6 +1033,7 @@ fn side(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
         if widgets::action_row(ui, "folder-open", "Open folder", false).clicked() {
             open_folder(app, ws);
         }
+        versions_row(app, ui, ws);
         if matches!(outcome(app), Some(Outcome::Program))
             && widgets::action_row(ui, "pin", "Pin this build", false).on_hover_text(tr("Keep this version in the sidebar to open any time.")).clicked()
         {
@@ -1064,6 +1085,28 @@ fn outcome_button(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace, size: theme::
 }
 
 /// Show a folder in the system file manager (a `file://` URL would open the browser instead).
+/// Go back to the source as an earlier round left it: a menu of the kept versions, newest first.
+/// Not while it builds. Going back keeps the current source as a version too, so it's undone the same way.
+fn versions_row(app: &mut CraftApp, ui: &mut Ui, ws: &Workspace) {
+    if app.facts.versions.is_empty() || app.runs.is_busy(&ws.root) {
+        return;
+    }
+    let button = widgets::action_row(ui, "history", "Go back to an earlier version", false)
+        .on_hover_text(tr("The source as each round of checks left it. What's there now is kept first, so you can come back."));
+    let mut picked = None;
+    egui::Popup::from_toggle_button_response(&button).id(egui::Id::new("project-versions")).close_behavior(egui::PopupCloseBehavior::CloseOnClick).show(|ui| {
+        for (name, label) in &app.facts.versions {
+            if widgets::menu_item(ui, false, label.clone()).clicked() {
+                picked = Some(name.clone());
+            }
+        }
+    });
+    if let Some(version) = picked {
+        app.act("rebuild_version_restore", serde_json::json!({"project": ws.root, "version": version}), tr("Go back to an earlier version"));
+        app.refresh_side_panel();
+    }
+}
+
 fn open_folder(app: &mut CraftApp, ws: &Workspace) {
     app.act("project_open_folder", serde_json::json!({"project": ws.root}), tr("Open the folder"));
 }
