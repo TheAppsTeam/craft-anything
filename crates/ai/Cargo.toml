@@ -13,6 +13,7 @@ workspace = true
 schemars = { workspace = true }
 craft-anything-evidence = { workspace = true }
 craft-anything-engine = { workspace = true }
+craft-anything-analysis = { workspace = true }
 craft-anything-engines = { workspace = true }
 craft-anything-formats = { workspace = true }
 craft-anything-platform = { workspace = true }

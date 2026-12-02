@@ -60,11 +60,58 @@ fn camel(s: &str) -> Option<String> {
 fn is_reserved(w: &str) -> bool {
     matches!(
         w,
-        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "export"
-            | "extends" | "false" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return"
-            | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "let"
-            | "static" | "implements" | "interface" | "package" | "private" | "protected" | "public" | "await" | "async" | "arguments"
-            | "eval" | "undefined" | "NaN" | "Infinity"
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+            | "yield"
+            | "let"
+            | "static"
+            | "implements"
+            | "interface"
+            | "package"
+            | "private"
+            | "protected"
+            | "public"
+            | "await"
+            | "async"
+            | "arguments"
+            | "eval"
+            | "undefined"
+            | "NaN"
+            | "Infinity"
     )
 }
 
@@ -228,7 +275,10 @@ fn suggest(
     match nodes.kind(id) {
         AstKind::VariableDeclarator(d) => {
             let init = d.init.as_ref()?;
-            if matches!(init.get_inner_expression(), Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::ClassExpression(_)) {
+            if matches!(
+                init.get_inner_expression(),
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) | Expression::ClassExpression(_)
+            ) {
                 return None; // the function's .name comes from the binding
             }
             from_value(init).or_else(|| from_uses(sem, sem.scoping().get_resolved_reference_ids(sym)))

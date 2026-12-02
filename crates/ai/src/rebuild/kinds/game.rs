@@ -179,6 +179,7 @@ impl TargetKind for GameKind {
             v.push(Box::new(MechanicsCheck));
             v.push(Box::new(DeepOnly(CreditsCheck)));
         }
+        v.push(Box::new(super::release::ReleaseCheck));
         v
     }
 }

@@ -223,7 +223,11 @@ impl TargetKind for WebsiteKind {
 
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
         // A site made from a request alone has nothing to compare with: it must build.
-        if matches!(ws.manifest.target, TargetRef::Website { .. }) { vec![Box::new(WebVisualCheck)] } else { vec![Box::new(BuildCheck)] }
+        if matches!(ws.manifest.target, TargetRef::Website { .. }) {
+            vec![Box::new(WebVisualCheck), Box::new(super::release::ReleaseCheck)]
+        } else {
+            vec![Box::new(BuildCheck), Box::new(super::release::ReleaseCheck)]
+        }
     }
 
     fn refine(&self, check: &CheckResult, sees_pictures: bool) -> String {

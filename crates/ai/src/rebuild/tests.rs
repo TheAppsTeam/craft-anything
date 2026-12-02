@@ -1428,8 +1428,8 @@ fn website_kind_compares_only_when_there_is_an_original() {
     let site = Workspace::create(d.path(), "Site", "Clone it", TargetRef::Website { url: "https://example.com".into() }).unwrap();
     let scratch = Workspace::create(d.path(), "Page", "A landing page", TargetRef::None).unwrap();
     let ids = |ws: &Workspace| kinds::WebsiteKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids(&site), [CheckResult::WEB_VISUAL]);
-    assert_eq!(ids(&scratch), [CheckResult::BUILD]);
+    assert_eq!(ids(&site), [CheckResult::WEB_VISUAL, "release"]);
+    assert_eq!(ids(&scratch), [CheckResult::BUILD, "release"]);
 }
 
 /// #494: the website check, run for real with no site to look at, fails with a note that names the
@@ -3134,7 +3134,11 @@ fn new_python_projects_build_and_save_screenshots_through_their_toolchain() {
     std::fs::write(app.join("fixture.png"), encode_png(&Image { width: 64, height: 36, rgba }).unwrap()).unwrap();
     let worker = check_worker(&ws, false);
     let checks = worker.run_checks(&ws, &AppKind, 1).unwrap();
-    assert_eq!(checks.iter().map(|c| (c.check.as_str(), c.passed)).collect::<Vec<_>>(), [("build", true), ("app-screenshot", true)], "{checks:?}");
+    assert_eq!(
+        checks.iter().map(|c| (c.check.as_str(), c.passed)).collect::<Vec<_>>(),
+        [("build", true), ("app-screenshot", true), ("release", true)],
+        "{checks:?}"
+    );
     let args = std::fs::read_to_string(app.join("build-args.txt")).unwrap();
     assert!(args.starts_with("-m\ncompileall\n-q\n") && args.ends_with(".\n"), "{args}");
     assert_eq!(args.lines().nth(3), Some("-f"), "{args}");
@@ -3204,7 +3208,8 @@ impl TargetKind for LaterChecks {
         self.0.goal()
     }
     fn checks(&self, ws: &Workspace) -> Vec<Box<dyn Check>> {
-        self.0.checks(ws).into_iter().skip(self.1).collect()
+        // The release read runs after every kind's checks; these tests are about the ones before it.
+        self.0.checks(ws).into_iter().skip(self.1).filter(|c| c.id() != "release").collect()
     }
 }
 
@@ -3216,7 +3221,7 @@ fn apps_keep_the_sheet_only_when_deep_mode_decompiles_a_program() {
     let d = tempfile::tempdir().unwrap();
     let prog = Workspace::create(d.path(), "Tool", "Rebuild this app", TargetRef::Local { path: d.path().join("tool.exe") }).unwrap();
     let ids = AppKind.checks(&prog).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics"]);
+    assert_eq!(ids, ["build", "app-runs", "app-screenshot", "mechanics", "release"]);
     assert!(brief(&prog, "app", true, false, None, false, None).contains(kinds::mechanics::MECHANICS_CONTRACT));
     assert!(!brief(&prog, "app", false, false, None, false, None).contains("app/mechanics.json"), "Clean room doesn't ask for it");
 
@@ -3235,11 +3240,11 @@ fn games_are_asked_for_the_sheet_checks_read() {
     let d = tempfile::tempdir().unwrap();
     let ws = Workspace::create(d.path(), "Arena", "Recreate this game", TargetRef::Local { path: d.path().to_path_buf() }).unwrap();
     let ids = |ws: &Workspace| GameKind.checks(ws).iter().map(|c| c.id()).collect::<Vec<_>>();
-    assert_eq!(ids(&ws), ["build", "app-screenshot", "game-self-test", "mechanics", "credits"]);
+    assert_eq!(ids(&ws), ["build", "app-screenshot", "game-self-test", "mechanics", "credits", "release"]);
     let b = brief(&ws, "game", false, false, None, false, None);
     assert!(b.contains("app/mechanics.json") && b.contains(kinds::mechanics::MECHANICS_CONTRACT), "{b}");
     let web = Workspace::create(d.path(), "Web game", "A game of this site", TargetRef::Website { url: "https://example.com".into() }).unwrap();
-    assert_eq!(ids(&web), ["build", "app-screenshot", "game-self-test"], "a website's game has no sheet and no original's files");
+    assert_eq!(ids(&web), ["build", "app-screenshot", "game-self-test", "release"], "a website's game has no sheet and no original's files");
     let web_brief = brief(&web, "game", true, true, None, false, None);
     assert!(web_brief.contains(kinds::self_test::SELF_TEST_CONTRACT) && !web_brief.contains("CREDITS.md"), "{web_brief}");
 }

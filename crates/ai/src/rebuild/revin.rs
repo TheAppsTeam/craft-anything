@@ -298,7 +298,9 @@ pub(crate) fn audit_prompt(capture: &Path, site: bool) -> String {
         read.push(format!("{n} App Store review(s) of the original, ranked, in capture/{REVIN_DIR}/{REVIEWS_DIR}/REVIEWS.md"));
     }
     if capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
-        read.push(format!("its competitors compared (ratings, complaints per 100 reviews, praise, features) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md"));
+        read.push(format!(
+            "its competitors compared (ratings, complaints per 100 reviews, praise, features) in capture/{REVIN_DIR}/{COMPETITORS_DIR}/COMPETITORS.md"
+        ));
     }
     let pages = if site {
         "the product's pages on review sites (G2, Capterra, Trustpilot), its app store pages if it has apps, and threads about it on Reddit and Hacker News"
@@ -331,7 +333,8 @@ the ones they pick, keeping what already works and what the checks compare; if t
                 if site { "products" } else { "apps" }
             )
         } else {
-            "The competitors are compared above; open the store pages of the two or three that matter most if you need more than COMPETITORS.md says.".to_string()
+            "The competitors are compared above; open the store pages of the two or three that matter most if you need more than COMPETITORS.md says."
+                .to_string()
         }
     )
 }
@@ -573,7 +576,10 @@ mod tests {
         // A website: the builder reads review sites and finds the alternatives itself.
         let site = audit_prompt(d.path(), true);
         assert!(site.contains("G2, Capterra, Trustpilot") && site.contains("capture/revin/reviews/collected.csv"), "{site}");
-        assert!(site.contains("source,url,date,rating,text") && site.contains("exactly as written") && site.contains("Never write a row you didn't read"), "{site}");
+        assert!(
+            site.contains("source,url,date,rating,text") && site.contains("exactly as written") && site.contains("Never write a row you didn't read"),
+            "{site}"
+        );
         assert!(site.contains("revin_app_reviews") && !site.contains(", input "), "{site}");
         assert!(site.contains("alternatives to") && site.contains("products people pick instead"), "{site}");
         assert!(site.contains("Write AUDIT.md") && site.contains("core_person_ask") && site.contains("Make only the ones they pick"), "{site}");

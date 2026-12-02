@@ -10,6 +10,7 @@ pub mod ios_tabs;
 pub mod mechanics;
 pub mod own;
 pub mod plugin_check;
+pub mod release;
 pub mod runs;
 pub mod screenshot;
 pub mod self_test;
