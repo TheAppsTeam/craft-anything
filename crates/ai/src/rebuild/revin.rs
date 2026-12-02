@@ -192,12 +192,23 @@ pub(super) struct Logic {
     pub members: u64,
     pub stubbed: u64,
     pub cost_usd: f64,
+    /// Compiled functions compared with the original's machine code (calls, strings, size), and
+    /// how many of them do something else.
+    pub parity_measured: u64,
+    pub parity_differs: u64,
 }
 
 pub(super) fn logic_report(dir: &Path) -> Option<Logic> {
     let v: Value = serde_json::from_slice(&std::fs::read(dir.join("LOGIC_REPORT.json")).ok()?).ok()?;
     let n = |k: &str| v[k].as_u64().unwrap_or(0);
-    Some(Logic { builds: v["build_ok"].as_bool() == Some(true), members: n("members"), stubbed: n("stubbed"), cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0) })
+    Some(Logic {
+        builds: v["build_ok"].as_bool() == Some(true),
+        members: n("members"),
+        stubbed: n("stubbed"),
+        cost_usd: v["cost_usd"].as_f64().unwrap_or(0.0),
+        parity_measured: v["machine_parity"]["measured"].as_u64().unwrap_or(0),
+        parity_differs: v["machine_parity"]["differs"].as_u64().unwrap_or(0),
+    })
 }
 
 /// What RevIn's probe pressed and saw while the original ran (`DYNAMIC_REPORT.json`), as a notes
@@ -562,6 +573,12 @@ impl Worker {
             logic.cost_usd,
             if logic.builds { "That package builds, so the rebuild starts from it." } else { "That package doesn't build, so the rebuild starts from the declarations; read the functions from there." }
         ));
+        if logic.parity_measured > 0 {
+            notes.push_str(&format!(
+                "- RevIn compared {} compiled function(s) with the original's machine code: {} call other functions or use other strings than the original does. LOGIC_REPORT.json → functions[].machine names them (missing_calls, extra_calls): fix those first.\n",
+                logic.parity_measured, logic.parity_differs
+            ));
+        }
         Ok(logic.builds.then_some(dir))
     }
 }
@@ -687,8 +704,13 @@ mod tests {
         std::fs::write(d.path().join("LOGIC_REPORT.json"), br#"{"build_ok": false, "members": 40, "stubbed": 9, "cost_usd": 1.5}"#).unwrap();
         let failed = logic_report(d.path()).unwrap();
         assert!(!failed.builds && failed.stubbed < failed.members);
-        std::fs::write(d.path().join("LOGIC_REPORT.json"), br#"{"build_ok": true, "members": 40}"#).unwrap();
-        assert!(logic_report(d.path()).unwrap().builds);
+        std::fs::write(
+            d.path().join("LOGIC_REPORT.json"),
+            br#"{"build_ok": true, "members": 40, "machine_parity": {"measured": 30, "mean": 0.7, "differs": 6}}"#,
+        )
+        .unwrap();
+        let built = logic_report(d.path()).unwrap();
+        assert!(built.builds && built.parity_differs < built.parity_measured, "{built:?}");
     }
 
     #[test]
