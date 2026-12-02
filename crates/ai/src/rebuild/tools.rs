@@ -114,6 +114,28 @@ pub fn specs() -> Vec<ToolSpec> {
             run: rebuild_questions_list,
         },
         ToolSpec {
+            id: "rebuild_versions_list",
+            title: "List a build's versions",
+            summary: "The versions of a project's source Craft Anything kept after each round of checks (newest first, the last 10): its name, round, how many checks passed and claims held, and which checks failed. Build output isn't kept.",
+            beginner: "Shows the earlier versions of your project, and how each one did.",
+            toolset: Toolset::Projects,
+            effects: Effects::READ_ONLY,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<ProjectParams>,
+            run: rebuild_versions_list,
+        },
+        ToolSpec {
+            id: "rebuild_version_restore",
+            title: "Go back to a version",
+            summary: "Put a kept version (from rebuild_versions_list) back in the project's app/ folder, for when a later round made things worse. The current source is kept first as a version of its own, so this can be undone the same way. Build output and app/.git stay. Refused while the project is building.",
+            beginner: "Takes your project back to an earlier version.",
+            toolset: Toolset::Projects,
+            effects: Effects::WRITES_FILESYSTEM,
+            requires: Requires::Nothing,
+            input_schema: schema_of::<RestoreParams>,
+            run: rebuild_version_restore,
+        },
+        ToolSpec {
             id: "rebuild_check",
             title: "Check my build",
             summary: "For the builder: test the project's current build against the original now, with the same checks Craft Anything runs after each turn (a website's likeness at each width with the padding, colour, font and layout differences; an app's or game's picture against the original's; whether it builds; the mechanics sheet; credits). The project's running build answers it, so the builder can fix what it lists and check again before replying. Not counted as a round. project defaults to the project this tool server works for.",
@@ -212,6 +234,15 @@ pub struct BuilderParams {
 pub struct ProjectParams {
     /// The project's folder.
     pub project: PathBuf,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RestoreParams {
+    /// The project's folder.
+    pub project: PathBuf,
+    /// The version's name, as rebuild_versions_list gives it (`round-003`).
+    pub version: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -473,6 +504,36 @@ fn rebuild_status(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolEr
         "note": m.note,
         "last_check": m.checks.last(),
         "waiting": Inbox::new(ws.inbox_dir()).pending().len(),
+    })))
+}
+
+fn rebuild_versions_list(_ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: ProjectParams = parse_params(params)?;
+    let ws = open(&p.project)?;
+    Ok(ToolOutput::Value(json!({"project": ws.root.display().to_string(), "versions": super::versions::list(&ws)})))
+}
+
+fn rebuild_version_restore(ctx: &mut Ctx<'_>, params: Value) -> Result<ToolOutput, ToolError> {
+    let p: RestoreParams = parse_params(params)?;
+    let mut ws = open(&p.project)?;
+    {
+        let runs = runs(ctx);
+        let mut set = runs.0.lock().unwrap_or_else(PoisonError::into_inner);
+        refresh(ctx, &mut set);
+        if set.is_running(&ws.root) {
+            return Err(ToolError::new(ErrorCode::BadInput, "The project is building now.")
+                .with_remediation("Stop the build with rebuild_stop, then go back to the version."));
+        }
+    }
+    let saved = super::versions::restore(&ws, &p.version).map_err(|e| ToolError::new(ErrorCode::NotFound, format!("Couldn't go back to it: {e}.")))?;
+    // What's in app/ now hasn't been checked.
+    ws.manifest.awaiting_check = true;
+    ws.save()?;
+    Ok(ToolOutput::Value(json!({
+        "project": ws.root.display().to_string(),
+        "restored": p.version,
+        "kept_before": saved,
+        "note": format!("app/ holds {} again; what was there is kept as {saved}. Its checks run with the next build or rebuild_check.", p.version),
     })))
 }
 

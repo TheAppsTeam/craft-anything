@@ -58,6 +58,7 @@ mod study;
 #[cfg(test)]
 mod tests;
 pub mod tools;
+pub mod versions;
 
 use brief::*;
 pub use kinds::{
@@ -1062,6 +1063,10 @@ impl Worker {
             let checks = self.checks_with_a_retry(ws, kind, round)?;
             ws.manifest.checks.extend(checks.iter().cloned());
             ws.manifest.awaiting_check = false;
+            // Each round's source is kept, so one that made things worse can be undone.
+            if let Err(e) = versions::keep_round(ws, round, &checks) {
+                log::warn!("round {round}'s source couldn't be kept as a version: {e}");
+            }
             // A round in which every check works (built and served) ends the streak; any other
             // round adds to it, across runs, until the limit stops the build.
             ws.manifest.not_working_checks = if checks.iter().all(|c| c.passed) { 0 } else { ws.manifest.not_working_checks.saturating_add(1) };
@@ -1186,6 +1191,9 @@ impl Worker {
         self.step(ws, Step::Check, Status::Checking, "Checking the build again…")?;
         let checks = self.checks_with_a_retry(ws, kind, round)?;
         ws.manifest.checks.extend(checks.iter().cloned());
+        if let Err(e) = versions::keep_round(ws, round, &checks) {
+            log::warn!("round {round}'s source couldn't be kept as a version: {e}");
+        }
         ws.save()?;
         for c in &checks {
             self.emit(RunEvent::Checked(c.clone()));

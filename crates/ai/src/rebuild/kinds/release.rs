@@ -8,7 +8,7 @@ use super::*;
 use craft_anything_analysis::standin::looks_secret;
 
 /// Folders that hold what a build made or fetched, not the project's own source.
-const SKIP_DIRS: &[&str] = &["build", "target", "node_modules", ".git", "DerivedData", ".build", "dist", "Pods", ".venv", "__pycache__", "shots"];
+pub(crate) const SKIP_DIRS: &[&str] = &["build", "target", "node_modules", ".git", "DerivedData", ".build", "dist", "Pods", ".venv", "__pycache__", "shots"];
 /// Files larger than this are data, not source.
 const MAX_FILE: u64 = 1024 * 1024;
 /// At most this many findings are named in the note.
