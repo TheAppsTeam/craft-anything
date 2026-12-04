@@ -246,6 +246,71 @@ fn dynamic_line(dir: &Path) -> String {
     if bits.is_empty() { String::new() } else { format!("- While it ran, {}.\n", bits.join("; ")) }
 }
 
+/// The AI services an `API_REPORT.json` in one of `dirs` saw the program call: "provider kind" (deduplicated).
+fn ai_services(dirs: &[PathBuf]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for d in dirs {
+        let Some(v) = std::fs::read(d.join("API_REPORT.json")).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else { continue };
+        for a in v["ai"].as_array().into_iter().flatten() {
+            let kind = a["kind"].as_str().unwrap_or("other");
+            if matches!(kind, "health" | "model_list") {
+                continue;
+            }
+            let line = format!(
+                "{} {}{}",
+                a["provider"].as_str().unwrap_or("?"),
+                kind.replace('_', " "),
+                if a["streaming"].as_bool().unwrap_or(false) { " (streaming)" } else { "" }
+            );
+            if !out.contains(&line) {
+                out.push(line);
+            }
+        }
+    }
+    out
+}
+
+/// The notes' line on AI in the original: the AI services it called (RevIn's API_REPORT.json in
+/// `api_dirs`), the model names and instructions to models in its code (`swift`'s
+/// RECOVERED_STRINGS.json) and the models it carries (RECOVERY_REPORT.json → resources.ml_models).
+fn ai_line(swift: &Path, api_dirs: &[PathBuf]) -> String {
+    let json = |p: PathBuf| std::fs::read(p).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+    let mut bits = Vec::new();
+    let services = ai_services(api_dirs);
+    if !services.is_empty() {
+        bits.push(format!("it called {} (api/API.md → AI services)", services.join(", ")));
+    }
+    if let Some(v) = json(swift.join("RECOVERED_STRINGS.json")) {
+        let models: Vec<&str> = v["ai"]["models"].as_array().into_iter().flatten().filter_map(|m| m["text"].as_str()).collect();
+        let prompts = v["ai"]["prompts"].as_array().map_or(0, Vec::len);
+        if !models.is_empty() {
+            bits.push(format!("its code names the model(s) {}", models.join(", ")));
+        }
+        if prompts > 0 {
+            bits.push(format!("it holds {prompts} instruction(s) to a model (RECOVERED_STRINGS.json → ai.prompts, with the functions using them)"));
+        }
+    }
+    if let Some(v) = json(swift.join("RECOVERY_REPORT.json")) {
+        let models: Vec<String> = v["resources"]["ml_models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|m| format!("{} ({})", m["path"].as_str().unwrap_or("?"), m["format"].as_str().unwrap_or("?")))
+            .collect();
+        if !models.is_empty() {
+            bits.push(format!("it carries {} on-device model(s): {} (RECOVERY_REPORT.json → resources.ml_models)", models.len(), models.join(", ")));
+        }
+    }
+    if bits.is_empty() {
+        return String::new();
+    }
+    format!(
+        "- AI in the original: {}. The rebuild makes the same calls with the same models and instructions, and keeps the on-device \
+models as they are; keys come from the person, never from the capture.\n",
+        bits.join("; ")
+    )
+}
+
 /// A short line from RevIn's recovery report.
 fn report_line(dir: &Path) -> String {
     let Ok(raw) = std::fs::read(dir.join("RECOVERY_REPORT.json")) else { return String::new() };
@@ -333,11 +398,24 @@ capture/{REVIN_DIR}/{REVIEWS_DIR}/{COLLECTED_CSV}{input}, and read the REVIEWS.m
 3. Write {AUDIT_FILE} in the project folder, in plain words: what the original's users complain about most (each with how many \
 reviews and two or three quotes with links), what they ask for, where competitors do better or offer more (with links), and a ranked \
 list of improvements for this {thing}: for each, what to change, why (the evidence above), and its size (small, medium, large). Fixes \
-for what users hate come before new features. Only what you read; say how many reviews it rests on, and mark a point that rests on \
+for what users hate come before new features.{local_ai} Only what you read; say how many reviews it rests on, and mark a point that rests on \
 fewer than three as thin. Never put reviewers' words or names in the {thing} itself.\n\
 4. Ask the person with core_person_ask which improvements to make (the list's items as choices, and a typed answer allowed). Make only \
 the ones they pick, keeping what already works and what the checks compare; if they pick none, stop.",
         already = if read.is_empty() { String::new() } else { format!("Already read for you: {}. ", read.join("; ")) },
+        local_ai = {
+            let services = ai_services(&[capture.join(REVIN_DIR).join(DYNAMIC_DIR).join(API_DIR), capture.join(REVIN_DIR).join(API_DIR)]);
+            if services.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " The original calls a cloud AI service ({}): one possible item is a local model in its place (RevIn's revin_train_task \
+teaches the offline model this one task from examples the person provides and serves the same OpenAI-style chat API on this Mac, model name default_model); size large, \
+and only with examples the person may use, never ones collected from that service's answers.",
+                    services.join(", ")
+                )
+            }
+        },
         competitors = if site || !capture.join(REVIN_DIR).join(COMPETITORS_DIR).join("COMPETITORS.md").is_file() {
             format!(
                 "Find 3 to 5 {} people pick instead (review sites' and stores' \"alternatives to\" pages, searches like \"<name> alternatives\") and, for each, read its rating and number of reviews as shown, what its users praise and complain about in their own words, and what it offers that the original doesn't, from its own pages; keep the links.",
@@ -364,10 +442,18 @@ capture/{REVIN_DIR}/{API_DIR}/ describes it (API.md to read, openapi.json and AP
 structure only, no values{}). Build the same calls with the same shapes; where the build can't reach that service, \
 serve the same shapes from a local stand-in rather than inventing others. Its from_code part lists what the site's own code \
 can call beyond that (GraphQL operations and API addresses found in its JavaScript, not observed): use it to name and \
-shape the actions the pages didn't show, never as proof that a call happened.",
+shape the actions the pages didn't show, never as proof that a call happened.{}",
         s["with_response_schema"].as_u64().unwrap_or(0),
         if auth.is_empty() { String::new() } else { format!(", auth: {auth}") },
-        if dir.join("api_client.py").exists() { "; api_client.py is a client of exactly those calls" } else { "" }
+        if dir.join("api_client.py").exists() { "; api_client.py is a client of exactly those calls" } else { "" },
+        {
+            let services = ai_services(&[dir.to_path_buf()]);
+            if services.is_empty() {
+                String::new()
+            } else {
+                format!(" It also calls AI services: {} (API.md → AI services); make the same calls, with the person's own key.", services.join(", "))
+            }
+        }
     ))
 }
 
@@ -540,6 +626,9 @@ impl Worker {
                 )),
                 Err(e) => notes.push_str(&format!("- Android package {}: RevIn couldn't read it ({}).\n", apk.display(), e.message)),
             }
+        }
+        if apple {
+            notes.push_str(&ai_line(&out.join("swift"), &[out.join(DYNAMIC_DIR).join(API_DIR)]));
         }
         Ok(notes)
     }
@@ -755,5 +844,41 @@ mod tests {
         let line = site_api_brief(d.path()).unwrap();
         assert!(line.contains("5 endpoint(s), 4 with a response schema, auth: bearer token (Authorization: Bearer); cookie session"), "{line}");
         assert!(line.contains("capture/revin/api/") && line.contains("api_client.py"), "{line}");
+    }
+
+    #[test]
+    fn the_ai_in_the_original_reaches_the_notes_and_the_audit() {
+        let d = tempfile::tempdir().unwrap();
+        let swift = d.path().join("swift");
+        let api = d.path().join("api");
+        std::fs::create_dir_all(&swift).unwrap();
+        std::fs::create_dir_all(&api).unwrap();
+        assert!(ai_line(&swift, &[api.clone()]).is_empty());
+        std::fs::write(
+            api.join("API_REPORT.json"),
+            br#"{"ai": [{"provider": "openai", "kind": "text_to_speech", "streaming": false},
+                        {"provider": "openai", "kind": "chat", "streaming": true},
+                        {"provider": "ollama", "kind": "model_list", "streaming": false}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            swift.join("RECOVERED_STRINGS.json"),
+            br#"{"ai": {"models": [{"text": "gpt-4o-mini-tts"}], "prompts": [{"text": "Speak naturally"}]}}"#,
+        )
+        .unwrap();
+        std::fs::write(swift.join("RECOVERY_REPORT.json"), br#"{"resources": {"ml_models": [{"path": "Plants.mlmodelc", "format": "coreml-compiled"}]}}"#)
+            .unwrap();
+        let line = ai_line(&swift, &[api.clone()]);
+        assert!(line.contains("openai text to speech, openai chat (streaming)"), "{line}");
+        assert!(!line.contains("model list"), "{line}");
+        assert!(line.contains("gpt-4o-mini-tts") && line.contains("1 instruction(s)") && line.contains("Plants.mlmodelc (coreml-compiled)"), "{line}");
+        // the audit offers a local model only when the original calls a cloud AI service
+        let capture = d.path().join("capture");
+        assert!(!audit_prompt(&capture, false).contains("revin_train_task"));
+        let dynamic_api = capture.join(REVIN_DIR).join(DYNAMIC_DIR).join(API_DIR);
+        std::fs::create_dir_all(&dynamic_api).unwrap();
+        std::fs::copy(api.join("API_REPORT.json"), dynamic_api.join("API_REPORT.json")).unwrap();
+        let audit = audit_prompt(&capture, false);
+        assert!(audit.contains("revin_train_task") && audit.contains("never ones collected from that service's answers"), "{audit}");
     }
 }
