@@ -167,6 +167,160 @@ pub fn compare_taps(original: &[Tap], build: &[Tap]) -> (String, Vec<Claim>) {
     (note, claims)
 }
 
+/// One step of a scenario and what it changed.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct FlowStep {
+    pub what: String,
+    pub opened: String,
+    /// The title after the step, when the step changed it from the one before (the first step's
+    /// is not compared: nothing says what was shown before it).
+    pub title: Option<String>,
+    pub added: BTreeSet<String>,
+}
+
+/// A scenario the probe played as a person would (type, send, see the answer; open a screen and
+/// press something on it), from `probe/flow_NN.json`.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Flow {
+    pub name: String,
+    pub completed: bool,
+    pub reason: String,
+    pub steps: Vec<FlowStep>,
+}
+
+/// The scenarios in a RevIn run's folder, in order.
+pub fn flows(dir: &Path) -> Vec<Flow> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir.join("probe"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e == "json") && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("flow_")))
+        .collect();
+    files.sort();
+    files
+        .iter()
+        .filter_map(|f| {
+            let doc: Value = serde_json::from_slice(&std::fs::read(f).ok()?).ok()?;
+            let mut before: Option<String> = None;
+            let steps = doc["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|st| {
+                    let after = st["after"]["title"].as_str().unwrap_or_default().trim().to_string();
+                    let title = before.as_ref().filter(|b| key(b) != key(&after)).map(|_| after.clone());
+                    before = Some(after);
+                    let typed = st["text"].as_str().map(text_key);
+                    let mut added: BTreeSet<String> =
+                        st["after"]["texts_added"].as_array().into_iter().flatten().filter_map(Value::as_str).map(text_key).collect();
+                    if let Some(t) = &typed {
+                        added.remove(t);
+                    }
+                    let action = st["action"].as_str().unwrap_or("tap");
+                    let target = st["target"].as_str().unwrap_or("the first field");
+                    FlowStep {
+                        what: format!("{} \"{target}\"", if action == "type" { "type into" } else { "press" }),
+                        opened: st["after"]["opened"].as_str().unwrap_or("none").to_string(),
+                        title,
+                        added,
+                    }
+                })
+                .collect();
+            Some(Flow {
+                name: doc["name"].as_str()?.to_string(),
+                completed: doc["completed"].as_bool() == Some(true),
+                reason: doc["reason"].as_str().unwrap_or_default().to_string(),
+                steps,
+            })
+        })
+        .collect()
+}
+
+/// The original's scenarios as steps to give the build's run (`--flows`), so the build is driven
+/// the same way: from `probe/flows_planned.json`. None when the original played none.
+pub fn given_flows(dir: &Path) -> Option<Value> {
+    let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("probe").join("flows_planned.json")).ok()?).ok()?;
+    let flows: Vec<Value> = doc["flows"]
+        .as_array()?
+        .iter()
+        .filter_map(|f| {
+            let steps: Vec<Value> = f["steps"]
+                .as_array()?
+                .iter()
+                .map(|st| {
+                    let mut step = serde_json::Map::new();
+                    for k in ["screen", "action", "target", "text"] {
+                        if let Some(v) = st.get(k).filter(|v| !v.is_null()) {
+                            step.insert(k.into(), v.clone());
+                        }
+                    }
+                    Value::Object(step)
+                })
+                .collect();
+            Some(json!({"name": f["name"].as_str()?, "steps": steps}))
+        })
+        .collect();
+    (!flows.is_empty()).then_some(Value::Array(flows))
+}
+
+/// Compare each of the original's finished scenarios with the same one played on the build.
+pub fn compare_flows(original: &[Flow], build: &[Flow]) -> (String, Vec<Claim>) {
+    let mut claims = Vec::new();
+    for o in original.iter().filter(|o| o.completed) {
+        let what = format!("The scenario \"{}\" goes as in the original", o.name);
+        let Some(b) = build.iter().find(|b| b.name == o.name) else {
+            claims.push(Claim::new(what, false, "it wasn't played on the build"));
+            continue;
+        };
+        if !b.completed {
+            let why = if b.reason.is_empty() { "it stopped part way".to_string() } else { format!("it stopped: {}", b.reason) };
+            claims.push(Claim::new(what, false, why));
+            continue;
+        }
+        let mut wrong = Vec::new();
+        for (i, (os, bs)) in o.steps.iter().zip(&b.steps).enumerate() {
+            let step = format!("step {} ({})", i + 1, os.what);
+            if os.opened != bs.opened {
+                wrong.push(format!("{step}: the original opened {}, the build {}", os.opened, bs.opened));
+            }
+            // Switching tabs is told by what appears; the hidden navigation title isn't seen.
+            if let Some(t) = os.title.as_ref().filter(|_| os.opened != "tab")
+                && bs.title.as_deref().map(key) != Some(key(t))
+            {
+                wrong.push(format!(
+                    "{step}: the original went to \"{t}\", the build {}",
+                    bs.title.as_deref().map_or("stayed".to_string(), |b| format!("to \"{b}\""))
+                ));
+            }
+            let shown = os.added.intersection(&bs.added).count();
+            if !os.added.is_empty() && shown * 2 < os.added.len() {
+                let missing: Vec<&str> = os.added.difference(&bs.added).take(3).map(String::as_str).collect();
+                wrong.push(format!("{step}: {shown} of {} texts appeared (missing: {})", os.added.len(), missing.join(", ")));
+            }
+        }
+        claims.push(Claim::new(what, wrong.is_empty(), wrong.join("; ")));
+    }
+    claims.truncate(MAX_CLAIMS);
+    let note = if claims.is_empty() {
+        String::new()
+    } else {
+        format!(" Scenarios played as a person would: {} of {} go as in the original.", claims.iter().filter(|c| c.passed).count(), claims.len())
+    };
+    (note, claims)
+}
+
+/// Whether the build kept running while it was driven: RevIn's `flows_summary` says if it was
+/// still running at the end and lists crash reports. None when the run doesn't say.
+pub fn kept_running(dir: &Path) -> Option<Claim> {
+    let doc: Value = serde_json::from_slice(&std::fs::read(dir.join("DYNAMIC_REPORT.json")).ok()?).ok()?;
+    let s = doc.get("flows_summary")?;
+    let crashes = s["crash_reports"].as_array().map_or(0, Vec::len);
+    let running = s["app_running_at_end"].as_bool() != Some(false);
+    let why = if crashes > 0 { format!("{crashes} crash report(s) while it was driven") } else { "it wasn't running at the end".to_string() };
+    Some(Claim::new("The build keeps running while it's used", running && crashes == 0, why))
+}
+
 /// The build's screen with the original's title, if it has one.
 fn matching<'a>(original: &Screen, build: &'a [Screen]) -> Option<&'a Screen> {
     build.iter().find(|b| !original.title.is_empty() && key(&b.title) == key(&original.title))
@@ -252,7 +406,17 @@ pub fn tabs_note(cx: &CheckCx, app: &Path, dir: &Path) -> (String, Vec<Claim>) {
     }
     let out = dir.join("tabs");
     let _ = std::fs::remove_dir_all(&out);
-    if let Err(e) = cx.call(RUN_TOOL, json!({"input": app.display().to_string(), "output": out.display().to_string(), "seconds": RUN_SECS})) {
+    let mut params = json!({"input": app.display().to_string(), "output": out.display().to_string(), "seconds": RUN_SECS});
+    // The original's scenarios are played on the build step for step (and no others), so each
+    // one can be compared.
+    if let Some(given) = given_flows(&original_dir) {
+        let file = dir.join("original-flows.json");
+        if std::fs::write(&file, serde_json::to_vec_pretty(&given).unwrap_or_default()).is_ok() {
+            params["flows"] = json!(file.display().to_string());
+            params["no_auto_flows"] = json!(true);
+        }
+    }
+    if let Err(e) = cx.call(RUN_TOOL, params) {
         return (format!(" Its tabs couldn't be compared with the original's: RevIn couldn't run the build ({}).", e.message), Vec::new());
     }
     let build = screens(&out);
@@ -269,6 +433,13 @@ pub fn tabs_note(cx: &CheckCx, app: &Path, dir: &Path) -> (String, Vec<Claim>) {
         claims.extend(tap_claims);
     }
     claims.extend(compare_api(&api_calls(&original_dir), &api_calls(&out)));
+    let played = flows(&original_dir);
+    if !played.is_empty() {
+        let (flow_note, flow_claims) = compare_flows(&played, &flows(&out));
+        note.push_str(&flow_note);
+        claims.extend(flow_claims);
+    }
+    claims.extend(kept_running(&out));
     (note, claims)
 }
 
@@ -385,6 +556,53 @@ mod tap_tests {
     }
 }
 
+#[cfg(test)]
+mod flow_tests {
+    use super::*;
+
+    fn flow(dir: &Path, name: &str, completed: bool, answer: &[&str]) {
+        std::fs::create_dir_all(dir.join("probe")).unwrap();
+        let doc = json!({"name": name, "completed": completed, "reason": if completed { "" } else { "no Send button" }, "steps": [
+            {"screen": "ollo", "action": "type", "target": "Ask ollo…", "text": "RevIn test", "after": {"title": "ollo", "opened": "none", "texts_added": ["RevIn test"]}},
+            {"screen": "ollo", "action": "tap", "target": "Send", "after": {"title": "ollo", "opened": "none", "texts_added": answer}}
+        ]});
+        std::fs::write(dir.join("probe/flow_00.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_scenario_that_answers_otherwise_or_stops_fails_and_the_original_steps_are_given_to_the_build() {
+        let d = tempfile::tempdir().unwrap();
+        let (o, b) = (d.path().join("o"), d.path().join("b"));
+        flow(&o, "ask", true, &["ollo isn't set up on your iPhone", "Ask ollo…"]);
+        let original = flows(&o);
+        assert!(original[0].steps[0].added.is_empty(), "the probe's own typed text isn't the app's answer");
+
+        flow(&b, "ask", true, &["Something else"]);
+        let (note, claims) = compare_flows(&original, &flows(&b));
+        assert!(!claims[0].passed && claims[0].detail.contains("step 2"), "{claims:?}");
+        assert!(note.contains("0 of 1"), "{note}");
+        flow(&b, "ask", false, &[]);
+        assert!(compare_flows(&original, &flows(&b)).1[0].detail.contains("no Send button"));
+        flow(&b, "ask", true, &["ollo isn't set up on your iPhone", "Ask ollo…"]);
+        assert!(compare_flows(&original, &flows(&b)).1[0].passed);
+
+        assert!(given_flows(&o).is_none(), "no plan, nothing to give");
+        std::fs::write(
+            o.join("probe/flows_planned.json"),
+            br#"{"flows": [{"name": "ask", "origin": "auto", "quota": "0", "steps": [{"screen": "ollo", "action": "type", "target": "Ask ollo", "text": null}]}]}"#,
+        )
+        .unwrap();
+        let given = given_flows(&o).unwrap();
+        assert_eq!(given[0]["name"], "ask");
+        assert!(given[0].get("origin").is_none() && given[0]["steps"][0].get("text").is_none(), "only the steps' own fields: {given}");
+
+        std::fs::write(b.join("DYNAMIC_REPORT.json"), br#"{"flows_summary": {"app_running_at_end": true, "crash_reports": ["x.ips"]}}"#).unwrap();
+        assert!(!kept_running(&b).unwrap().passed, "a crash report fails it");
+        std::fs::write(b.join("DYNAMIC_REPORT.json"), br#"{"flows_summary": {"app_running_at_end": true, "crash_reports": []}}"#).unwrap();
+        assert!(kept_running(&b).unwrap().passed);
+    }
+}
+
 /// Compares two real RevIn runs when `IOS_TABS_ORIGINAL` and `IOS_TABS_BUILD` name their folders.
 #[cfg(test)]
 mod live {
@@ -399,6 +617,14 @@ mod live {
             println!("{} {} {}", if c.passed { "PASS" } else { "FAIL" }, c.title, c.detail);
         }
         assert!(claims.iter().any(|c| c.title.contains("tab opens")), "every tab gets a claim");
+        let (note, claims) = super::compare_flows(&super::flows(std::path::Path::new(&o)), &super::flows(std::path::Path::new(&b)));
+        println!("{note}");
+        for c in claims.iter().chain(super::kept_running(std::path::Path::new(&b)).as_ref()) {
+            println!("{} {} {}", if c.passed { "PASS" } else { "FAIL" }, c.title, c.detail);
+        }
+        if let Some(given) = super::given_flows(std::path::Path::new(&o)) {
+            println!("given flows: {}", given.as_array().map_or(0, Vec::len));
+        }
         let (note, claims) = super::compare_taps(&super::taps(std::path::Path::new(&o)), &super::taps(std::path::Path::new(&b)));
         println!("{note}");
         for c in &claims {
